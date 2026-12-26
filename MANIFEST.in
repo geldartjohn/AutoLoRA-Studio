@@ -1,0 +1,7 @@
+include .gitignore .github/workflows/ci.yml
+include README.md CONTRIBUTING.md docs/car-example.md docs/engineering.md docs/studio.jpg docs/framing.jpg LICENSE pyproject.toml uv.lock run.sh
+include requirements-ml.txt requirements-ml.lock.txt
+recursive-include scripts *.sh *.py
+recursive-include static *.html *.js *.css *.svg
+include static/example/front.webp static/example/side.webp static/example/rear.webp
+recursive-include tests *.py

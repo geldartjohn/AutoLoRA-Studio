@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autolora"
+version = "3.0.0"
+description = "Prepare product photos and train object LoRAs with AI Toolkit"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "fastapi>=0.115,<1", "pydantic>=2,<3", "uvicorn>=0.30,<1", "python-multipart>=0.0.18,<1",
+  "pillow>=11,<13", "numpy>=2,<3", "httpx>=0.28,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pyyaml>=6,<7"]
+heic = ["pillow-heif>=0.18"]
+
+[project.urls]
+Repository = "https://github.com/geldartjohn/AutoLoRA-Studio"
+Issues = "https://github.com/geldartjohn/AutoLoRA-Studio/issues"
+
+[project.scripts]
+autolora = "autolora.cli:main"
+
+[tool.setuptools]
+packages = ["autolora", "autolora.captions"]
+
+[tool.setuptools.data-files]
+"share/autolora/static" = ["static/index.html", "static/mark.svg"]
+"share/autolora/static/example" = ["static/example/front.webp", "static/example/side.webp", "static/example/rear.webp"]
+"share/autolora/static/css" = ["static/css/*.css"]
+"share/autolora/static/js" = ["static/js/*.js"]
+"share/autolora/static/js/views" = ["static/js/views/*.js"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+filterwarnings = ["ignore::DeprecationWarning:fastapi.testclient", "ignore:Using `httpx` with `starlette.testclient`"]

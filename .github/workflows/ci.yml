@@ -1,0 +1,76 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.13"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install uv
+      - run: ./scripts/setup.sh
+        env:
+          AUTOLORA_PYTHON: ${{ matrix.python }}
+      - run: .venv/bin/python -m pytest -q
+      - name: Exercise real Chrome on desktop and mobile layouts
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uv run --locked --extra dev --extra heic --with playwright python -m pytest -q tests/test_ui.py
+      - name: Lint Python
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: uvx ruff@0.17.8 check autolora scripts tests
+      - name: Check shell scripts and JavaScript
+        run: |
+          for script in run.sh scripts/*.sh; do bash -n "$script"; done
+          for module in static/js/*.js static/js/views/*.js; do
+            node --input-type=module --check < "$module"
+          done
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - name: Build source archive, build wheel from it and install outside the checkout
+        run: |
+          uv build
+          uv venv --python 3.13 "$RUNNER_TEMP/installed"
+          uv pip install --python "$RUNNER_TEMP/installed/bin/python" dist/*.whl
+      - name: Test the installed command, API and UI assets
+        working-directory: ${{ runner.temp }}
+        run: |
+          installed/bin/autolora --help
+          AUTOLORA_DATA_DIR="$RUNNER_TEMP/data" installed/bin/python - <<'PY'
+          import os
+          from pathlib import Path
+          from fastapi.testclient import TestClient
+          from autolora.app import app
+
+          assets = Path(os.environ["GITHUB_WORKSPACE"]) / "static"
+          with TestClient(app, base_url="http://127.0.0.1") as client:
+              assert client.get("/api/health").json()["app"] == "autolora"
+              assert client.get("/").content == (assets / "index.html").read_bytes()
+              for asset in assets.rglob("*"):
+                  if asset.is_file():
+                      response = client.get("/static/" + asset.relative_to(assets).as_posix())
+                      assert response.content == asset.read_bytes(), asset
+              project = client.post("/api/examples/car").json()
+              images = client.get(f"/api/projects/{project['id']}").json()["images"]
+              assert len(images) == 3 and all(image["caption"] for image in images)
+          PY

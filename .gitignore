@@ -1,0 +1,61 @@
+# Environments
+.venv/
+.venv-ml/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Personal data — never commit (projects, photos, databases, Toolkit runtime)
+data/
+runtimes/
+legacy/
+*.sqlite3
+*.sqlite3-*
+*.db
+outputs/
+exports/
+models/
+
+# Media and weights (tests generate their fixtures at runtime)
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[aA][vV][iI][fF]
+*.[jJ][fF][iI][fF]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+*.[gG][iI][fF]
+*.[bB][mM][pP]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[rR][aA][wW]
+*.[cC][rR]2
+*.[nN][eE][fF]
+*.[aA][rR][wW]
+*.[dD][nN][gG]
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+*.onnx
+*.zip
+
+# Allow only the bundled car and reviewed screenshots from that project.
+!/static/example/front.webp
+!/static/example/side.webp
+!/static/example/rear.webp
+!/docs/framing.jpg
+!/docs/studio.jpg
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
