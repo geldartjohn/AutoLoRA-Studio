@@ -1,7 +1,7 @@
-import { api, clear, confirmDialog, cropView, debounce, guard, h, icon, imageUrl, modal, plural, segmented, toast } from '../lib.js';
+import { api, clear, confirmDialog, cropView, debounce, guard, h, icon, imageUrl, modal, photoList, plural, segmented, toast } from '../lib.js';
 import { state, reviewImages } from '../state.js';
 
-let root, strip, stage, side, cells;
+let root, strip, stage, side, cells, items;
 let activeId = null;
 let detail = null;
 let showAll = false;
@@ -13,11 +13,11 @@ const ratio = (key) => { const [a, b] = key.split(':').map(Number); return a / b
 
 function mount(container) {
   root = container;
-  cells = new Map();
   detail = null;
-  const items = list();
+  items = list();
   if (!items.some(i => i.id === activeId)) activeId = items[0]?.id ?? null;
   strip = h('div', { class: 'strip', role: 'listbox', 'aria-label': 'Images' });
+  cells = photoList(strip, cell, fillCell);
   stage = h('div', { class: 'stage' });
   side = h('div', { class: 'editor-side' });
   const project = state.project;
@@ -30,14 +30,14 @@ function mount(container) {
         segmented(state.system.resolutions.map(r => ({ value: r, label: String(r) })), project.config.resolution, setResolution, { size: 'sm' })),
       !state.reviewIds && h('button', { class: 'btn sm ghost', onclick: resetAll,
         title: 'Reset every crop to automatic framing' }, icon('refresh'), 'Reset all crops')),
-    state.images.length ? h('div', { class: 'frame-layout' },
+    h('div', { class: 'frame-layout' },
       h('div', { class: 'stack-sm', style: { minHeight: 0 } },
         h('div', { class: 'row between small' },
           h('span', { class: 'muted strip-count' }, plural(items.length, 'frame')),
           h('label', { class: 'check small' }, h('input', { type: 'checkbox', checked: showAll, onchange: (e) => { showAll = e.target.checked; refreshAll(); } }), 'Show excluded')),
         strip),
-      h('div', { class: 'editor' }, stage, side))
-      : h('div', { class: 'empty' }, h('p', null, 'No photos imported yet.'), h('a', { class: 'btn', href: `#/p/${state.pid}/import` }, 'Import photos')));
+      h('div', { class: 'editor' }, stage, side)),
+    h('div', { class: 'empty' }, h('p', null, 'No photos imported yet.'), h('a', { class: 'btn', href: `#/p/${state.pid}/import` }, 'Import photos')));
   stageObserver = new ResizeObserver(() => fitStage());
   stageObserver.observe(stage);
   renderStrip();
@@ -48,7 +48,8 @@ function mount(container) {
     drag = null;
     document.removeEventListener('keydown', onKey);
     stageObserver?.disconnect();
-    root = null;
+    cells.disconnect();
+    root = strip = stage = side = cells = items = detail = null;
     return cropWrite;
   };
 }
@@ -56,11 +57,16 @@ function mount(container) {
 // --- strip -----------------------------------------------------------------
 
 function cell(image) {
-  const thumb = h('div', { class: 'crop-thumb' });
-  const el = h('button', { class: 'crop-cell', role: 'option', onclick: () => select(image.id) }, thumb);
-  fillCell(el, image);
-  cells.set(image.id, el);
-  return el;
+  const id = image.id;
+  return h('button', { class: `crop-cell${image.included ? '' : ' excluded'}`, role: 'option',
+    title: image.filename, tabIndex: id === activeId ? 0 : -1,
+    'aria-selected': String(id === activeId), onclick: () => select(id) });
+}
+
+function markActive(el, active) {
+  el.tabIndex = active ? 0 : -1;
+  el.classList.toggle('active', active);
+  el.setAttribute('aria-selected', String(active));
 }
 
 function fitThumb(thumb, image, crop = image.crop) {
@@ -72,25 +78,32 @@ function fitThumb(thumb, image, crop = image.crop) {
 }
 
 function fillCell(el, image) {
-  const thumb = el.querySelector('.crop-thumb');
-  fitThumb(thumb, image);
-  el.classList.toggle('active', image.id === activeId);
-  el.classList.toggle('excluded', !image.included);
-  el.setAttribute('aria-selected', image.id === activeId ? 'true' : 'false');
-  el.title = image.filename;
-  for (const extra of el.querySelectorAll('.cell-flag')) extra.remove();
+  const crop = image.crop;
   const worst = image.warnings.find(w => w.level === 'bad') || image.warnings.find(w => w.level === 'warn');
+  const key = [crop?.x, crop?.y, crop?.w, crop?.h, crop?.tw, crop?.th, image.included, worst?.level, worst?.text].join('/');
+  if (el.dataset.frame === key) return;
+  el.dataset.frame = key;
+  if (!el.firstChild) el.append(h('div', { class: 'crop-thumb' }));
+  fitThumb(el.firstChild, image);
+  markActive(el, image.id === activeId);
+  el.classList.toggle('excluded', !image.included);
+  el.querySelector('.cell-flag')?.remove();
   if (worst) el.append(h('span', { class: `cell-flag ${worst.level}`, title: worst.text }, icon('warn')));
 }
 
 function renderStrip() {
   if (!strip) return;
-  cells = new Map();
-  const items = list();
+  root.querySelector('.frame-layout').hidden = !state.images.length;
+  root.querySelector('.empty').hidden = !!state.images.length;
   const count = root?.querySelector('.strip-count');
   if (count) count.textContent = plural(items.length, 'frame');
-  clear(strip, items.map(cell));
-  cells.get(activeId)?.scrollIntoView({ block: 'nearest' });
+  cells.sync(strip, items);
+  const active = cells.nodes.get(activeId);
+  if (active) {
+    cells.show(active);
+    markActive(active, true);
+    active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
 }
 
 // --- editor ---------------------------------------------------------------
@@ -100,10 +113,15 @@ function select(id) {
   commitWheel.flush();
   const previousId = activeId;
   activeId = id;
-  const previous = cells.get(previousId);
-  if (previous && state.byId.has(previousId)) fillCell(previous, state.byId.get(previousId));
-  const el = cells.get(id);
-  if (el) { fillCell(el, state.byId.get(id)); el.scrollIntoView({ block: 'nearest' }); }
+  const previous = cells.nodes.get(previousId);
+  if (previous) markActive(previous, false);
+  const el = cells.nodes.get(id);
+  if (el) {
+    cells.show(el);
+    markActive(el, true);
+    if (strip.contains(document.activeElement)) el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   loadDetail();
 }
 
@@ -123,7 +141,6 @@ function renderStage(image) {
   const box = h('div', { class: 'crop-box' }, h('div', { class: 'thirds' }),
     ['nw', 'ne', 'sw', 'se'].map(c => h('div', { class: `handle ${c}`, dataset: { corner: c } })));
   const tag = h('div', { class: 'dims-tag' });
-  const items = list();
   const index = items.findIndex(i => i.id === image.id);
   const nav = [
     h('button', { class: 'stage-nav prev', 'aria-label': 'Previous photo (←)', disabled: index <= 0, onclick: () => step(-1) }, icon('chevl')),
@@ -195,7 +212,6 @@ function renderSide() {
 }
 
 function step(delta) {
-  const items = list();
   const index = items.findIndex(i => i.id === activeId);
   const next = items[Math.max(0, Math.min(items.length - 1, index + delta))];
   if (next) select(next.id);
@@ -232,7 +248,7 @@ function onPointerDown(e) {
     const dy = (ev.clientY - drag.py) / rect.height;
     drag.crop = drag.corner ? resized(drag.start, drag.corner, dx, dy, image) : moved(drag.start, dx, dy);
     placeBox(drag.crop);
-    const cellThumb = cells.get(activeId)?.querySelector('.crop-thumb');
+    const cellThumb = cells.nodes.get(activeId)?.querySelector('.crop-thumb');
     if (cellThumb) fitThumb(cellThumb, image, drag.crop);
   };
   const up = () => {
@@ -367,10 +383,25 @@ async function showRender() {
 
 const refreshAll = debounce(() => {
   if (!root) return;
-  const items = list();
+  items = list();
   if (!items.some(i => i.id === activeId)) activeId = items[0]?.id ?? null;
   renderStrip();
-  loadDetail();
+  if (!detail || detail.id !== activeId) {
+    drag = null;
+    commitWheel.flush();
+    loadDetail();
+    return;
+  }
+  // A snapshot after a concurrent import must not break pointer capture.
+  const index = items.findIndex(i => i.id === activeId);
+  stage.querySelector('.prev').disabled = index <= 0;
+  stage.querySelector('.next').disabled = index >= items.length - 1;
+  stage.querySelector('.stage-label').textContent = `${index + 1} / ${items.length} · ${detail.filename}`;
+  if (!drag && !wheelEdit) {
+    detail = state.byId.get(activeId);
+    placeBox(detail.crop);
+    renderSide();
+  }
 }, 60);
 
 function onEvent(type, payload) {
@@ -379,9 +410,10 @@ function onEvent(type, payload) {
   else if (type === 'images') {
     let structural = false;
     for (const row of payload) {
-      const el = cells.get(row.id);
+      if (state.reviewIds && !state.reviewIds.has(row.id)) continue;
+      const el = cells.nodes.get(row.id);
       const visible = showAll || row.included;
-      if (el && visible) fillCell(el, row);
+      if (el && visible) cells.update(row);
       else if (el !== undefined || visible) structural = true;
       if (row.id === activeId && !drag && !wheelEdit) {
         if (detail) {

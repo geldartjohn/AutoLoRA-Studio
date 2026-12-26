@@ -1,5 +1,6 @@
 """Regression coverage for product captions, streaming and user edits during captioning."""
 import sys
+import threading
 from pathlib import Path
 
 import httpx
@@ -73,6 +74,53 @@ def test_cancelled_caption_does_not_save_late_results(studio, dataset, ctx, monk
     with pytest.raises(TaskCancelled):
         studio.captions.run(ctx, pid, ids)
     assert not any(i["caption"] for i in studio.db.images(pid))
+
+
+def test_queued_crops_are_rechecked_before_upload(studio, dataset, ctx, monkeypatch):
+    pid, ids = dataset
+    sent = []
+
+    def caption(client, settings, system, prompt, crop, max_tokens, temperature):
+        if not sent:
+            studio.update_image(pid, ids[1], {"included": False})
+            studio.update_image(pid, ids[2], {"crop": {"x": .1, "y": .1, "w": .4, "h": .4, "aspect": "1:1"}})
+        sent.append(crop)
+        return "A backpack on a bench."
+
+    monkeypatch.setattr(service, "openai_caption", caption)
+    result = studio.captions.run(ctx, pid, ids)
+    assert len(sent) == result["captioned"] == 2
+    assert result["skipped"] == 2 and not result["failed"]
+    assert all(not studio.db.image(pid, iid)["caption"] for iid in ids[1:3])
+
+
+def test_local_prefetch_overlaps_inference_and_isolates_a_broken_crop(
+        studio, dataset, ctx, monkeypatch, fake_caption_model):
+    pid, ids = dataset
+    studio.db.save_settings({"caption_backend": "local", "caption_python": sys.executable, "caption_batch_size": 1})
+    (studio.project_dir(pid) / "previews" / f"{ids[1]}.jpg").unlink()
+    render, send = service.render_preview_crop, studio.captions.worker._send
+    second_started = threading.Event()
+    prepared = []
+
+    def observe(path, crop, size):
+        prepared.append(path.stem)
+        if path.stem == ids[1]:
+            second_started.set()
+        return render(path, crop, size)
+
+    def record(message):
+        if message["op"] == "caption" and message["items"][0]["id"] == ids[0]:
+            # While the first item is in flight, at most one more can be prepared.
+            assert second_started.wait(5) and prepared == ids[:2]
+        send(message)
+
+    monkeypatch.setattr(service, "render_preview_crop", observe)
+    monkeypatch.setattr(studio.captions.worker, "_send", record)
+    result = studio.captions.run(ctx, pid, ids)
+    assert result["captioned"] == 3 and result["failed"] == 1
+    assert not studio.db.image(pid, ids[1])["caption"]
+    assert not list(studio.data_dir.glob("caption-*"))
 
 
 def test_local_caption_crops_are_bounded_by_batch_size(studio, dataset, ctx, monkeypatch, fake_caption_model):

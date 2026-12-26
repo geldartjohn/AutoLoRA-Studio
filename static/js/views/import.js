@@ -1,4 +1,4 @@
-import { api, bytes, clear, confirmDialog, guard, h, icon, imageUrl, lazyImg, modal, plural, progressBar, toast } from '../lib.js';
+import { api, bytes, clear, confirmDialog, guard, h, icon, imageUrl, lazyImg, modal, photoList, plural, progressBar, toast } from '../lib.js';
 import { on, projectTasks, reloadProject, reviewImages, state } from '../state.js';
 
 const IMAGE_RE = /\.(jpe?g|jfif|png|webp|bmp|tiff?|gif|avif|heic|heif)$/i;
@@ -14,7 +14,7 @@ let root, grid, statsEl, selectionBar, uploadEl, issuesEl, filterEl;
 let filter = 'all';
 let selected = new Set();
 let lastClicked = null;
-let tiles = new Map();
+let tiles;
 const uploads = new Map();
 const skippedFiles = new Map();
 
@@ -32,7 +32,7 @@ function mount(container) {
   filter = 'all';
   lastClicked = null;
   selected = new Set();
-  tiles = new Map();
+  tiles = photoList(root, tile, fillTile);
   const fileInput = h('input', { type: 'file', multiple: true, accept: 'image/*,.heic,.heif,.avif', hidden: true,
     onchange: () => { uploadFiles(pid, [...fileInput.files]); fileInput.value = ''; } });
   const folderInput = h('input', { type: 'file', multiple: true, hidden: true, webkitdirectory: true,
@@ -91,7 +91,8 @@ function mount(container) {
     container.removeEventListener('dragleave', leave);
     container.removeEventListener('drop', dropped);
     document.removeEventListener('keydown', keys);
-    root = grid = uploadEl = issuesEl = null;
+    tiles.disconnect();
+    root = grid = uploadEl = issuesEl = statsEl = filterEl = selectionBar = null;
   };
 }
 
@@ -101,14 +102,21 @@ function visible() {
 }
 
 function render() {
-  for (const id of selected) if (!state.byId.has(id)) selected.delete(id);
   renderChips();
   renderStats();
   root.querySelector('.dropzone').classList.toggle('compact', state.images.length > 0);
-  tiles = new Map();
-  const items = visible();
-  clear(grid, items.length ? items.map(tile) : (state.images.length ? h('p', { class: 'muted empty-inline' }, 'Nothing matches this filter.') : null));
+  tiles.sync(grid, visible());
+  for (const id of selected) if (!tiles.nodes.has(id)) selected.delete(id);
+  if (!tiles.nodes.has(lastClicked)) lastClicked = null;
+  syncEmpty();
   syncSelection();
+}
+
+function syncEmpty() {
+  const empty = grid.lastElementChild?.classList.contains('empty-inline') && grid.lastElementChild;
+  if (tiles.nodes.size || !state.images.length) {
+    if (empty) empty.remove();
+  } else if (!empty) grid.append(h('p', { class: 'muted empty-inline' }, 'Nothing matches this filter.'));
 }
 
 function renderChips() {
@@ -122,47 +130,52 @@ function renderChips() {
 }
 
 function tile(image) {
-  const el = h('button', { class: 'tile', dataset: { id: image.id }, title: image.filename,
-    'aria-pressed': String(selected.has(image.id)), onclick: (e) => toggleSelect(image.id, e) });
-  fillTile(el, image);
-  tiles.set(image.id, el);
-  return el;
+  const id = image.id;
+  return h('button', { class: `tile${selected.has(id) ? ' selected' : ''}`, dataset: { id }, title: image.filename,
+    'aria-pressed': String(selected.has(id)), onclick: (e) => toggleSelect(id, e) });
 }
 
 function fillTile(el, image) {
+  // File metadata and the thumbnail never change for an existing image ID.
+  if (!el.firstChild) {
+    const flags = image.flags.map(f => ({ blurry: 'Soft', dark: 'Dark', overexposed: 'Bright', low_contrast: 'Flat' }[f])).filter(Boolean);
+    el.append(lazyImg(imageUrl(state.pid, image), image.filename),
+      h('span', { class: 'tile-check' }, icon('check')),
+      h('div', { class: 'tile-badges' }),
+      h('div', { class: 'tile-foot' },
+        h('span', { class: 'tile-meta', title: `${image.width}×${image.height}` }, `${image.width}×${image.height}`),
+        h('span', { class: 'tile-meta' }, `${image.megapixels ?? ''} MP`),
+        flags.length ? h('span', { class: 'tile-meta warn-text', title: flags.join(', ') }, icon('warn', 'sm'), flags[0]) : null));
+  }
+  const key = image.included + '/' + !!image.duplicate_of;
+  if (el.dataset.badges === key) return;
+  el.dataset.badges = key;
   el.classList.toggle('excluded', !image.included);
-  el.classList.toggle('selected', selected.has(image.id));
-  const flags = image.flags.map(f => ({ blurry: 'Soft', dark: 'Dark', overexposed: 'Bright', low_contrast: 'Flat' }[f])).filter(Boolean);
-  clear(el,
-    lazyImg(imageUrl(state.pid, image, 'thumb'), image.filename),
-    h('span', { class: 'tile-check' }, icon('check')),
-    h('div', { class: 'tile-badges' },
-      !image.included ? h('span', { class: 'badge' }, 'Excluded') : null,
-      image.duplicate_of ? h('span', { class: 'badge warn', title: 'Near-duplicate of another photo' }, 'Duplicate') : null),
-    h('div', { class: 'tile-foot' },
-      h('span', { class: 'tile-meta', title: `${image.width}×${image.height}` },
-        `${image.width}×${image.height}`),
-      h('span', { class: 'tile-meta' }, `${image.megapixels ?? ''} MP`),
-      flags.length ? h('span', { class: 'tile-meta warn-text', title: flags.join(', ') }, icon('warn', 'sm'), flags[0]) : null));
+  clear(el.querySelector('.tile-badges'),
+    !image.included ? h('span', { class: 'badge' }, 'Excluded') : null,
+    image.duplicate_of ? h('span', { class: 'badge warn', title: 'Near-duplicate of another photo' }, 'Duplicate') : null);
 }
 
 function toggleSelect(id, event) {
-  const ids = visible().map(i => i.id);
+  const ids = event.shiftKey ? visible().map(i => i.id) : null;
   if (event.shiftKey && lastClicked && ids.includes(lastClicked)) {
     const [a, b] = [ids.indexOf(lastClicked), ids.indexOf(id)].sort((x, y) => x - y);
     ids.slice(a, b + 1).forEach(i => selected.add(i));
   } else if (selected.has(id)) selected.delete(id);
   else selected.add(id);
   lastClicked = id;
-  syncSelection();
+  syncSelection(event.shiftKey ? null : id);
 }
 
-function syncSelection() {
-  for (const [id, el] of tiles) {
-    el.classList.toggle('selected', selected.has(id));
-    el.setAttribute('aria-pressed', String(selected.has(id)));
+function syncSelection(changed = null) {
+  for (const [id, el] of changed ? [[changed, tiles.nodes.get(changed)]] : tiles.nodes) {
+    const active = selected.has(id);
+    if (active === el.classList.contains('selected')) continue;
+    el.classList.toggle('selected', active);
+    el.setAttribute('aria-pressed', String(active));
   }
   selectionBar.hidden = selected.size === 0;
+  if (!selected.size) return;
   clear(selectionBar,
     h('strong', null, `${selected.size} selected`),
     selected.size <= 2 ? h('button', { class: 'btn sm', onclick: inspect }, icon('eye'),
@@ -363,20 +376,29 @@ function diskDialog() {
   load('');
 }
 
-function onEvent(type, payload) {
+function onEvent(type, payload, changes) {
   if (!grid) return;
   if (type === 'images') {
+    if (changes && !['id', 'position', 'included', 'duplicate_of'].some(key => changes.has(key))) return;
     const test = FILTERS.find(f => f.id === filter).test;
+    let selectionChanged = false;
     for (const row of payload) {
       if (state.reviewIds && !state.reviewIds.has(row.id)) continue;
-      const el = tiles.get(row.id);
-      if (el && test(row)) fillTile(el, row);
-      else if (el) { el.remove(); tiles.delete(row.id); if (selected.delete(row.id)) syncSelection(); }
-      else if (test(row)) {
-        grid.querySelector('.empty-inline')?.remove();
-        grid.append(tile(row));
+      if (!test(row)) {
+        tiles.remove(row.id);
+        if (selected.delete(row.id)) selectionChanged = true;
+      } else if (tiles.nodes.has(row.id)) {
+        tiles.update(row);
+      } else {
+        // Concurrent upload batches can finish out of order.
+        const last = state.byId.get(grid.lastElementChild?.dataset.id);
+        if (last && row.position < last.position) return render();
+        if (!tiles.nodes.size) clear(grid);
+        grid.append(tiles.update(row));
       }
     }
+    if (selectionChanged) syncSelection();
+    syncEmpty();
     root.querySelector('.dropzone').classList.toggle('compact', state.images.length > 0);
     renderChips();
     renderStats();

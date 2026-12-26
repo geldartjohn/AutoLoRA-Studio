@@ -175,7 +175,67 @@ export function cropView(el, pid, image, crop = image.crop) {
 }
 
 export function lazyImg(src, alt = '') {
-  return h('img', { src, alt, loading: 'lazy', decoding: 'async', draggable: false });
+  return h('img', { src: src || null, alt, loading: 'lazy', decoding: 'async', draggable: false });
+}
+
+/** Keep stable nodes across snapshots and build expensive contents on approach.
+ * Shells preserve scroll extent and keyboard order. Once mounted, an editor
+ * remains mounted while scrolling, so drafts, focus and undo survive updates. */
+export function photoList(viewport, create, paint) {
+  const nodes = new Map();
+  const pending = new Map();
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) if (entry.isIntersecting) show(entry.target);
+  }, { root: viewport, rootMargin: '600px' });
+
+  function show(el) {
+    const image = pending.get(el);
+    if (!image) return;
+    observer.unobserve(el);
+    pending.delete(el);
+    paint(el, image);
+  }
+
+  function update(image) {
+    let el = nodes.get(image.id);
+    if (!el) {
+      el = create(image);
+      nodes.set(image.id, el);
+      if (nodes.size > 40) {
+        pending.set(el, image);
+        observer.observe(el);
+      }
+    }
+    if (pending.has(el)) pending.set(el, image);
+    else paint(el, image);
+    return el;
+  }
+
+  function remove(id) {
+    const el = nodes.get(id);
+    if (!el) return;
+    if (pending.delete(el)) observer.unobserve(el);
+    nodes.delete(id);
+    el.remove();
+  }
+
+  function sync(parent, images) {
+    const keep = new Set(images.map(i => i.id));
+    for (const id of nodes.keys()) if (!keep.has(id)) remove(id);
+    let cursor = parent.firstElementChild;
+    for (const image of images) {
+      const el = update(image);
+      if (cursor === el) cursor = cursor.nextElementSibling;
+      else parent.insertBefore(el, cursor);
+    }
+  }
+
+  function disconnect() {
+    observer.disconnect();
+    pending.clear();
+    nodes.clear();
+  }
+  return { nodes, update, sync, remove, show, disconnect };
 }
 
 // --- icons (inline SVG, stroke-based) --------------------------------------------

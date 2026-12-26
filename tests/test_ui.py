@@ -177,3 +177,108 @@ def test_combine_subject_groups(page):
     selected.click()
     pw.expect(selected).to_have_count(0)
     pw.expect(kept).to_have_count(3)
+
+
+def test_large_project_applies_deltas_without_replacing_editors(page):
+    """Exercise real bulk SSE updates without generating hundreds of large files."""
+    import io
+
+    from PIL import Image
+
+    from autolora.app import S
+
+    # Synthetic rows use a tiny thumbnail and no extra image files.
+    photo = io.BytesIO()
+    Image.new("RGB", (16, 12), "orange").save(photo, format="JPEG")
+    page.route("**/images/*/*", lambda route: route.fulfill(body=photo.getvalue(), content_type="image/jpeg"))
+    page.get_by_text("Try car example").click()
+    tiles = page.locator(".tile")
+    pw.expect(tiles).to_have_count(3)
+    studio = S()
+    pid = studio.db.projects()[0]["id"]
+    first = studio.db.images(pid)[0]
+    photos = [dict(first, id=f"test{i}", filename=f"photo{i}.jpg", position=i) for i in range(3, 240)]
+    with studio.db.tx() as conn:
+        for row in photos:
+            studio.db.insert_image(row, conn)
+    # Later upload batches can finish first. The visible range and Shift-click
+    # selection must agree with the project's order even before finalization.
+    studio.publish_images(pid, [row["id"] for row in photos[100:]])
+    studio.publish_images(pid, [row["id"] for row in photos[:100]])
+    pw.expect(tiles).to_have_count(240)
+    assert tiles.nth(3).get_attribute("title") == "photo3.jpg"
+    assert page.locator(".tile img").count() < 120
+    tiles.first.click()
+    tiles.last.click(modifiers=["Shift"])
+    pw.expect(page.get_by_text("240 selected")).to_be_visible()
+    page.get_by_role("button", name="Exclude", exact=True).click()
+    pw.expect(page.get_by_text("0 included", exact=True)).to_be_visible()
+    pw.expect(page.locator(".selection-bar")).to_be_hidden()
+    page.keyboard.press("Control+a")
+    page.get_by_role("button", name="Include", exact=True).click()
+    pw.expect(page.get_by_text("240 included")).to_be_visible()
+
+    page.get_by_text("Next · Select").click()
+    pw.expect(page.locator("#view")).to_have_attribute("data-view", "select")
+    pw.expect(tiles).to_have_count(240)
+    untouched = tiles.first.locator("img").element_handle()
+    tiles.nth(1).click()
+    pw.expect(page.locator(".tile.excluded")).to_have_count(1)
+    assert untouched.evaluate("image => image.isConnected")
+    page.locator(".tile.excluded").click()
+    pw.expect(page.get_by_text("240 included")).to_be_visible()
+
+    page.get_by_text("Next · Frame").click()
+    strip = page.locator(".crop-cell")
+    pw.expect(strip).to_have_count(240)
+    assert page.locator(".crop-cell img").count() < 120
+    strip.last.click()
+    pw.expect(page.locator(".stage-label")).to_contain_text("240 / 240")
+    page.keyboard.press("ArrowLeft")
+    pw.expect(page.locator(".stage-label")).to_contain_text("239 / 240")
+    pw.expect(page.locator(".crop-cell.active img")).to_have_count(1)
+    pw.expect(strip.nth(238)).to_be_focused()
+    pw.expect(page.locator('.crop-cell[tabindex="0"]')).to_have_count(1)
+
+    page.get_by_text("Next · Caption").click()
+    cards = page.locator(".caption-card")
+    pw.expect(cards).to_have_count(240)
+    assert cards.locator("textarea").count() < 120
+    draft = cards.first.locator("textarea")
+    handle = draft.element_handle()
+    draft.focus()
+    studio.update_image(pid, first["id"], {"caption": "ohwx_fastback car on a bridge"})
+    pw.expect(draft).to_have_value("ohwx_fastback car on a bridge")
+    pw.expect(draft).to_be_focused()
+    with page.expect_response(lambda r: r.request.method == "PATCH"):
+        draft.fill("ohwx_fastback car in a showroom")
+        studio.publish_refresh(pid, "import")
+    pw.expect(draft).to_be_focused()
+    page.get_by_role("button", name="Mark all reviewed").click()
+    pw.expect(page.get_by_text("240/240 reviewed")).to_be_visible()
+    assert handle.evaluate("editor => editor.isConnected")
+    cards.last.scroll_into_view_if_needed()
+    pw.expect(cards.last.locator('input[type="checkbox"]')).to_be_checked()
+    pw.expect(draft).to_have_value("ohwx_fastback car in a showroom")
+
+
+def test_import_refresh_clears_selection_outside_filter(page):
+    from autolora.app import S
+
+    page.get_by_text("Try car example").click()
+    tiles = page.locator(".tile")
+    pw.expect(tiles).to_have_count(3)
+    studio = S()
+    pid = studio.db.projects()[0]["id"]
+    first, _, last = studio.db.images(pid)
+    studio.update_image(pid, last["id"], {"included": False})
+    page.locator(".chip", has_text="In dataset").click()
+    pw.expect(tiles).to_have_count(2)
+    tiles.first.click()
+    pw.expect(page.get_by_text("1 selected")).to_be_visible()
+    studio.db.update_image(first["id"], included=False)
+    studio.publish_refresh(pid, "import")
+    pw.expect(tiles).to_have_count(1)
+    pw.expect(page.locator(".selection-bar")).to_be_hidden()
+    page.keyboard.press("Delete")
+    pw.expect(page.locator("dialog")).to_have_count(0)

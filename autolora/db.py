@@ -10,8 +10,12 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
+
+from pydantic import TypeAdapter
 
 from .config import SECRET_SETTINGS, coerce_setting, merged_settings
 
@@ -69,6 +73,9 @@ IMAGE_COLUMNS = ("id", "project_id", "filename", "file", "sha256", "dhash", "wid
                  "identity_score", "crop", "crop_mode", "caption", "caption_status",
                  "reviewed", "position", "created_at", "updated_at")
 JSON_IMAGE_COLUMNS = {"quality", "crop"}
+# Crop and quality are small, frequently read JSON documents. Parse each
+# directly from SQLite text without re-creating a decoder or column map.
+decode_image_json = TypeAdapter(dict[str, Any] | None).validate_json
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
@@ -234,32 +241,52 @@ class Database:
             db.execute("DELETE FROM projects WHERE id=?", (project_id,))
 
     # --- images -----------------------------------------------------------------
-    @staticmethod
-    def image_from_row(row) -> dict:
-        image = dict(row)
-        for key in JSON_IMAGE_COLUMNS:
-            image[key] = json.loads(image[key]) if image.get(key) else None
-        image["included"] = bool(image["included"])
-        image["reviewed"] = bool(image["reviewed"])
-        return image
-
-    def images(self, project_id: str, ids=None) -> list[dict]:
+    def iter_images(self, project_id: str, ids=None, *, columns=IMAGE_COLUMNS,
+                    included_only=False) -> Iterator[dict]:
+        """Read only requested fields, in dataset order. Callers choose columns, never HTTP clients."""
+        if not columns or not set(columns).issubset(IMAGE_COLUMNS):
+            raise ValueError("Unknown image columns.")
+        params = [project_id]
+        where = "project_id=?" + (" AND included=1" if included_only else "")
+        conn = self.conn()
+        remaining = None
         if ids is not None:
-            ids = [safe_id(i) for i in ids]
-            if not ids:
-                return []
-            marks = ",".join("?" * len(ids))
-            rows = self.query(f"SELECT * FROM images WHERE project_id=? AND id IN ({marks}) ORDER BY position, created_at",
-                              (project_id, *ids))
-        else:
-            rows = self.query("SELECT * FROM images WHERE project_id=? ORDER BY position, created_at", (project_id,))
-        return [self.image_from_row(row) for row in rows]
+            selected = dict.fromkeys(safe_id(i) for i in ids)
+            if not selected:
+                return
+            if len(selected) < conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER):
+                where += f" AND id IN ({','.join('?' * len(selected))})"
+                params.extend(selected)
+            else:
+                # Older SQLite builds cap a query at 999 parameters. Preserve
+                # project order and skip unrequested rows before decoding JSON.
+                remaining = selected
+        fields = ("id," if remaining else "") + ",".join(columns)
+        cursor = conn.execute(f"SELECT {fields} FROM images WHERE {where} ORDER BY position, created_at", params)
+        cursor.row_factory = None
+        documents = JSON_IMAGE_COLUMNS.intersection(columns)
+        booleans = {"included", "reviewed"}.intersection(columns)
+        for row in cursor:
+            if remaining:
+                if row[0] not in remaining:
+                    continue
+                row = row[1:]
+            image = dict(zip(columns, row))
+            for key in documents:
+                if image[key]:
+                    image[key] = decode_image_json(image[key])
+            for key in booleans:
+                image[key] = bool(image[key])
+            yield image
+
+    def images(self, project_id: str, ids=None, *, columns=IMAGE_COLUMNS, included_only=False) -> list[dict]:
+        return list(self.iter_images(project_id, ids, columns=columns, included_only=included_only))
 
     def image(self, project_id: str, image_id: str) -> dict:
-        row = self.one("SELECT * FROM images WHERE project_id=? AND id=?", (project_id, safe_id(image_id)))
+        row = next(self.iter_images(project_id, [image_id]), None)
         if row is None:
             raise KeyError("Image not found.")
-        return self.image_from_row(row)
+        return row
 
     def insert_image(self, record: dict, db=None) -> None:
         values = dict(record)

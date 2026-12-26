@@ -41,7 +41,12 @@ def nearest_aspect(ratio: float) -> str:
 
 
 def center_crop(width: int, height: int, resolution: int, aspect: str | None = None) -> dict:
-    """Largest centered crop at the nearest bucket aspect."""
+    """Return an independent crop. Many photos share the same camera dimensions."""
+    return _center_crop(width, height, resolution, aspect).copy()
+
+
+@lru_cache(maxsize=512)
+def _center_crop(width: int, height: int, resolution: int, aspect: str | None) -> dict:
     key = aspect or nearest_aspect(width / height)
     # The label is approximate. The actual bucket can differ by up to 5%,
     # enough to change a wheel's shape or a product's proportions.

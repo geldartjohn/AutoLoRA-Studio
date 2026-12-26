@@ -1,5 +1,5 @@
 import { $, api, ago, clear, guard, h, icon, lazyImg, modal, plural, progressBar, toast } from './lib.js';
-import { clearProject, connectEvents, forgetProject, included, loadProject, loadProjects, loadSystem, on, setProject, state } from './state.js';
+import { clearProject, connectEvents, forgetProject, loadProject, loadProjects, loadSystem, on, setProject, state } from './state.js';
 import importView from './views/import.js';
 import selectView from './views/select.js';
 import frameView from './views/frame.js';
@@ -74,37 +74,25 @@ function hasSelection(project) {
   return project?.config.identity?.reference_images?.length > 0;
 }
 
-function stepStatus(id) {
-  const images = state.images;
-  if (!images.length) return id === 'import' ? 'Add photos' : '';
-  const inc = included();
-  switch (id) {
-    case 'import': return plural(images.length, 'photo');
-    case 'select': return hasSelection(state.project) ? `${inc.length} matched`
-      : `${inc.length} included`;
-    case 'frame': {
-      const issues = inc.filter(i => i.warnings.some(w => w.level === 'bad')).length;
-      return issues ? plural(issues, 'issue') : `${inc.length} framed`;
-    }
-    case 'caption': {
-      const done = inc.filter(i => i.caption).length;
-      return `${done}/${inc.length}`;
-    }
-    case 'train': return state.exports.length ? (state.exports[0].toolkit ? 'In Toolkit' : 'Exported') : 'Recipe';
+function workflowProgress() {
+  let count = 0, issues = 0, framed = 0, captioned = 0;
+  for (const image of state.images) {
+    if (!image.included) continue;
+    count++;
+    if (image.crop) framed++;
+    if (image.caption) captioned++;
+    if (image.warnings.some(w => w.level === 'bad')) issues++;
   }
-  return '';
-}
-
-function stepDone(id) {
-  const inc = included();
-  switch (id) {
-    case 'import': return state.images.length > 0;
-    case 'select': return hasSelection(state.project);
-    case 'frame': return inc.length > 0 && inc.every(i => i.crop);
-    case 'caption': return inc.length > 0 && inc.every(i => i.caption);
-    case 'train': return state.exports.length > 0;
-  }
-  return false;
+  const matched = hasSelection(state.project);
+  const latest = state.exports[0];
+  return {
+    import: [!!state.images.length, state.images.length ? plural(state.images.length, 'photo') : 'Add photos'],
+    select: [matched, count + (matched ? ' matched' : ' included')],
+    frame: [count > 0 && framed === count, issues ? plural(issues, 'issue') : framed + ' framed'],
+    caption: [count > 0 && captioned === count, captioned + '/' + count],
+    train: [!!latest, latest ? (latest.toolkit ? 'In Toolkit' : 'Exported') : 'Recipe'],
+    count,
+  };
 }
 
 function renderTopbar() {
@@ -114,20 +102,37 @@ function renderTopbar() {
   bar.hidden = !state.project || route.name !== 'project';
   if (bar.hidden) return clear(bar);
   const p = state.project;
+  const stats = workflowProgress();
   const next = route.check ? STEPS.at(-1) : STEPS[STEPS.findIndex(step => step.id === route.step) + 1];
   const head = $('#view .view-head');
   if (head && next && route.step !== 'train') {
     const button = head.querySelector('.next-step') || h('a', { class: 'btn primary next-step', href: `#/p/${p.id}/${next.id}` },
       `Next · ${next.label}`, icon('chevr'));
-    button.hidden = route.step === 'import' ? !state.images.length : !included().length;
+    button.hidden = route.step === 'import' ? !state.images.length : !stats.count;
     if (!button.parentNode) head.append(button);
   }
-  clear(bar,
-    h('nav', { class: 'steps', 'aria-label': 'Workflow' }, STEPS.map(step => h('a', {
-      href: `#/p/${p.id}/${step.id}`, class: `step ${route.step === step.id ? 'active' : ''} ${stepDone(step.id) ? 'done' : ''}`,
-      'aria-label': step.label, 'aria-current': route.step === step.id ? 'page' : null,
-    }, h('span', { class: 'step-num' }, stepDone(step.id) && route.step !== step.id ? icon('check') : icon(step.icon)),
-    h('span', { class: 'step-text' }, h('span', null, step.label), h('small', null, stepStatus(step.id)))))));
+  const key = p.id + '/' + route.step;
+  let nav = bar.firstElementChild;
+  if (nav?.dataset.key !== key) {
+    nav = h('nav', { class: 'steps', 'aria-label': 'Workflow', dataset: { key } }, STEPS.map(step =>
+      h('a', { href: `#/p/${p.id}/${step.id}`, class: `step ${route.step === step.id ? 'active' : ''}`,
+        'aria-label': step.label, 'aria-current': route.step === step.id ? 'page' : null,
+      }, h('span', { class: 'step-num' }),
+      h('span', { class: 'step-text' }, h('span', null, step.label), h('small')))));
+    clear(bar, nav);
+  }
+  STEPS.forEach(({ id, icon: glyph }, index) => {
+    const [done, label] = stats[id];
+    const link = nav.children[index];
+    const number = link.firstElementChild;
+    if (!number.firstChild || done !== link.classList.contains('done')) {
+      link.classList.toggle('done', done);
+      clear(number, icon(done && id !== route.step ? 'check' : glyph));
+    }
+    const status = link.querySelector('small');
+    const text = state.images.length || id === 'import' ? label : '';
+    if (status.textContent !== text) status.textContent = text;
+  });
 }
 
 // --- task tray -----------------------------------------------------------------
@@ -415,7 +420,7 @@ async function boot() {
   }
   connectEvents();
   const topbarUpdate = debounceFrame(renderTopbar);
-  on((type, payload) => {
+  on((type, payload, changes) => {
     if (['project-meta', 'refresh'].includes(type)) renderProjects();
     if (type === 'project-deleted') {
       try { localStorage.removeItem('step-' + payload); } catch { /* Storage may be disabled. */ }
@@ -425,7 +430,7 @@ async function boot() {
     if (['images', 'refresh', 'project', 'project-meta', 'exports'].includes(type)) topbarUpdate();
     if (['task', 'tasks'].includes(type)) renderTray();
     if (['system', 'worker', 'connection'].includes(type)) renderStatus();
-    if (current?.view.onEvent) current.view.onEvent(type, payload);
+    if (current?.view.onEvent) current.view.onEvent(type, payload, changes);
   });
   renderStatus();
   renderTray();

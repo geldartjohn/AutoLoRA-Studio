@@ -5,8 +5,6 @@ import asyncio
 import io
 import json
 import os
-import shutil
-import tempfile
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -295,9 +293,10 @@ def car_example():
 def get_project(project_id: str):
     s = S()
     project = s.db.project(project_id)
-    images = s.db.images(project_id)
-    return {"project": project, "images": s.image_payload(images),
-            "tasks": s.tasks.active(project_id), "exports": s.db.exports(project_id)}
+    # The image rows already contain JSON primitives. Encode in this worker
+    # instead of asking FastAPI to recursively walk every field a second time.
+    return JSONResponse({"project": project, "images": s.browser_images(project_id),
+                         "tasks": s.tasks.active(project_id), "exports": s.db.exports(project_id)})
 
 
 @app.patch("/api/projects/{project_id}")
@@ -354,20 +353,14 @@ def delete_project(project_id: str):
 def upload(project_id: str, files: list[UploadFile] = File(...)):
     s = S()
     s.db.project(project_id)
-    inbox = Path(tempfile.mkdtemp(prefix=".inbox-", dir=s.project_dir(project_id)))
-    saved = []
-    try:
-        for index, upload_file in enumerate(files):
-            name = Path(upload_file.filename or f"upload_{index}").name
-            if not name or name.startswith("."):
-                continue
-            target = inbox / f"{index:04d}{Path(name).suffix.lower()}"
-            with target.open("wb") as handle:
-                shutil.copyfileobj(upload_file.file, handle, length=1 << 20)
-            saved.append((target, upload_file.filename or name))
-        result = s.import_files(project_id, saved, move=True)
-    finally:
-        shutil.rmtree(inbox, ignore_errors=True)
+    # UploadFile already owns a seekable spooled file for the request.
+    # Ingest finishes before FastAPI closes it, so no second inbox copy is needed.
+    sources = []
+    for index, item in enumerate(files):
+        name = item.filename or f"upload_{index}"
+        if Path(name).name and not Path(name).name.startswith("."):
+            sources.append((item.file, name))
+    result = s.import_files(project_id, sources)
     result.pop("ids", None)
     return result
 
@@ -481,7 +474,7 @@ def caption_run(project_id: str, data: schemas.Captions = schemas.Captions()):
     s = S()
     s.db.project(project_id)
     scope = data.scope
-    images = s.db.images(project_id, data.ids)
+    images = s.db.images(project_id, data.ids, columns=("id", "included", "caption"))
     missing_only = data.ids is None and scope == "missing"
     ids = [i["id"] for i in images if i["included"] and (not missing_only or not i["caption"].strip())]
     if not ids:
@@ -515,26 +508,29 @@ def caption_bulk(project_id: str, data: schemas.Replace):
 @app.get("/api/projects/{project_id}/checks")
 def project_checks(project_id: str):
     s = S()
-    return recipe.preflight(s.db.project(project_id), s.db.images(project_id))
+    images = s.db.images(project_id, columns=recipe.CHECK_COLUMNS, included_only=True)
+    return JSONResponse(recipe.preflight(s.db.project(project_id), images))
 
 
 @app.get("/api/projects/{project_id}/recipe")
 def get_recipe(project_id: str):
     s = S()
     project = s.db.project(project_id)
-    images = s.db.images(project_id)
+    exports = s.db.exports(project_id)
+    columns = recipe.CHECK_COLUMNS + ("identity_score",) + (("file",) if exports else ())
+    images = s.db.images(project_id, columns=columns, included_only=True)
     params = recipe.resolve(project, images, s.gpu_vram_mb())
     config = recipe.build_job_config(project, params, "<AI Toolkit datasets folder>/" + params["name"],
                                      "<AI Toolkit training folder>")
-    fmt = s.db.settings()["export_format"]
-    exports = s.db.exports(project_id)
-    current = recipe.fingerprint(project, images, fmt, params)
-    return {"params": params, "yaml": recipe.to_yaml(config), "checks": recipe.preflight(project, images),
-            "preset": recipe.PRESETS[params["preset"]],
-            "subject_match": recipe.subject_match_share(project, images),
-            "estimate_minutes": recipe.estimate_minutes(params),
-            "included": sum(1 for i in images if i["included"]),
-            "exports": exports, "stale": bool(exports) and exports[0]["fingerprint"] != current}
+    stale = False
+    if exports:
+        current = recipe.fingerprint(project, images, s.db.settings()["export_format"], params)
+        stale = exports[0]["fingerprint"] != current
+    return JSONResponse({
+        "params": params, "yaml": recipe.to_yaml(config), "checks": recipe.preflight(project, images),
+        "preset": recipe.PRESETS[params["preset"]], "subject_match": recipe.subject_match_share(project, images),
+        "estimate_minutes": recipe.estimate_minutes(params), "included": len(images), "exports": exports, "stale": stale,
+    })
 
 
 @app.post("/api/projects/{project_id}/export")

@@ -18,6 +18,7 @@ import os
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 FAKE = os.environ.get("AUTOLORA_FAKE_CAPTION") == "1"
 _out = sys.stdout
@@ -26,6 +27,17 @@ _out = sys.stdout
 def emit(**event) -> None:
     _out.write("@@" + json.dumps(event, ensure_ascii=False) + "\n")
     _out.flush()
+
+
+def _load_rgb(path):
+    """Detach decoded pixels from the file without copying an RGB preview."""
+    from PIL import Image
+
+    with Image.open(path) as image:
+        if image.mode != "RGB":
+            return image.convert("RGB")
+        image.load()
+        return image
 
 
 class Captioner:
@@ -140,10 +152,7 @@ class Captioner:
         import torch
 
         texts = [self._template(system, prompt)] * len(items)
-        images = []
-        for item in items:
-            with Image.open(item["image"]) as image:
-                images.append(image.convert("RGB"))
+        images = [_load_rgb(item["image"]) for item in items]
         inputs = self.processor(text=texts, images=images, return_tensors="pt", padding=True).to(self.model.device)
         generation = {"max_new_tokens": int(max_tokens), "do_sample": temperature > 0}
         if temperature > 0:
@@ -306,11 +315,13 @@ class Embedder:
             return self.model(**inputs).pooler_output[0].float().cpu().numpy()
 
     def vector(self, path: str, query: str = "", *, with_box=False):
+        vector, box = self._encode(_load_rgb(path), query)
+        return (vector, box) if with_box else vector
+
+    def _encode(self, image, query):
         import numpy as np
         from PIL import Image
 
-        with Image.open(path) as source:
-            image = source.convert("RGB")
         box = self.locate(image, query)
         normalized_box = None
         if box is not None:
@@ -327,21 +338,30 @@ class Embedder:
         if not norm or not np.isfinite(vector).all():
             raise ValueError("empty embedding")
         vector = (vector / norm).astype("<f4")
-        return (vector, normalized_box) if with_box else vector
+        return vector, normalized_box
 
     def embed(self, request: dict) -> None:
         self.load(request["model_path"])
+        query = ""
         if request.get("detector_path"):
             self.load_detector(request["detector_path"])
-        query = request.get("query") or ""
+            query = request.get("query") or ""
         rid = request.get("request_id")
-        for item in request["items"]:
-            try:
-                vector, box = self.vector(item["image"], query if request.get("detector_path") else "", with_box=True)
-                emit(event="embedding", request_id=rid, id=item["id"], box=box,
-                     vector=base64.b64encode(vector.tobytes()).decode())
-            except Exception as exc:  # noqa: BLE001 - reported per item
-                emit(event="embedding", request_id=rid, id=item["id"], error=f"{exc.__class__.__name__}: {exc}")
+        items = request["items"]
+        # Decode just one preview ahead. The detector and embedding models
+        # stay on the main thread, with results emitted in input order.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            upcoming = pool.submit(_load_rgb, items[0]["image"]) if items else None
+            for index, item in enumerate(items):
+                current = upcoming
+                if index + 1 < len(items):
+                    upcoming = pool.submit(_load_rgb, items[index + 1]["image"])
+                try:
+                    vector, box = self._encode(current.result(), query)
+                    emit(event="embedding", request_id=rid, id=item["id"], box=box,
+                         vector=base64.b64encode(vector.tobytes()).decode())
+                except Exception as exc:  # noqa: BLE001 - reported per item
+                    emit(event="embedding", request_id=rid, id=item["id"], error=f"{exc.__class__.__name__}: {exc}")
         emit(event="done", request_id=rid)
 
 

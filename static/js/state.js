@@ -17,7 +17,11 @@ export const state = {
 
 const listeners = new Set();
 export function on(fn) { listeners.add(fn); return () => listeners.delete(fn); }
-export function emit(type, payload) { for (const fn of [...listeners]) { try { fn(type, payload); } catch (e) { console.error(e); } } }
+export function emit(type, payload, changes) {
+  for (const fn of [...listeners]) {
+    try { fn(type, payload, changes); } catch (e) { console.error(e); }
+  }
+}
 
 let systemToken = 0;
 export async function loadSystem() {
@@ -89,19 +93,27 @@ function setImages(rows) {
 
 export function patchImages(rows) {
   revision++;
-  let added = false;
+  // SSE supplies full rows, even for one checkbox. Track shallow differences
+  // so views keyed by scalar fields can skip unrelated edits entirely.
+  const changes = new Set();
+  let reorder = false;
   for (const row of rows) {
-    if (state.byId.has(row.id)) {
-      Object.assign(state.byId.get(row.id), row);
-      continue;
+    const current = state.byId.get(row.id);
+    if (current) {
+      for (const key in row) if (current[key] !== row[key]) changes.add(key);
+      if (current.position !== row.position) reorder = true;
+      Object.assign(current, row);
     } else {
+      // Most upload batches append in order. Sort only when concurrent
+      // batches arrive out of order or the server moves an existing row.
+      if (row.position < state.images.at(-1)?.position) reorder = true;
+      changes.add('id');
       state.images.push(row);
-      added = true;
+      state.byId.set(row.id, row);
     }
-    state.byId.set(row.id, row);
   }
-  if (added) state.images.sort((a, b) => a.position - b.position);
-  emit('images', rows);
+  if (reorder) state.images.sort((a, b) => a.position - b.position);
+  emit('images', rows, changes);
   reloadProjects();
 }
 
@@ -173,7 +185,11 @@ export function connectEvents() {
         case 'image':
           break; // superseded by 'images'
         case 'refresh':
-          if (message.project_id === state.pid) refresh();
+          if (message.project_id === state.pid) {
+            // User actions are already committed. Only debounce background batches.
+            if (['identity', 'resolution'].includes(message.reason)) refresh.flush();
+            else refresh();
+          }
           reloadProjects();
           break;
         case 'project-deleted':

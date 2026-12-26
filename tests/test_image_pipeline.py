@@ -1,7 +1,9 @@
 """CPU regression coverage for photo integrity, curation and object-aware framing."""
+import hashlib
 import io
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from tempfile import SpooledTemporaryFile
 
 import numpy as np
 import pytest
@@ -171,3 +173,98 @@ def test_preview_matches_export_bytes_and_flattens_transparency(tmp_path, fmt):
         imaging.write_export(result, preview, fmt)
         path = imaging.save_export(result, tmp_path / "export", fmt)
         assert preview.getvalue() == path.read_bytes()
+
+
+@pytest.mark.parametrize("limit", [1, 1 << 20], ids=["disk", "memory"])
+def test_ingest_borrowed_upload_matches_disk_input_and_rewinds(tmp_path, limit):
+    path = synthetic_photo(tmp_path / "sample.jpg", size=(720, 480))
+    contents = path.read_bytes()
+    digest = hashlib.sha256(contents).hexdigest()
+    expected = imaging.ingest(path, tmp_path / "disk", "sample")
+    with SpooledTemporaryFile(max_size=limit, mode="w+b") as upload:
+        upload.write(contents)
+        assert imaging.file_sha256(upload) == imaging.file_sha256(path) == digest
+        assert upload.tell() == 0
+        upload.seek(10)
+        result = imaging.ingest(upload, tmp_path / "browser", "sample", sha256=digest)
+        assert upload.tell() == 0 and upload.read() == contents
+        assert result == expected
+    for file in (result["file"], "previews/sample.jpg", "thumbs/sample.jpg"):
+        assert (tmp_path / "browser" / file).read_bytes() == (tmp_path / "disk" / file).read_bytes()
+    assert not list(tmp_path.rglob("*.upload"))
+
+
+@pytest.mark.parametrize("data", [b"broken", b"P6\n1 1\n255\n\x00\xff\xff"])
+def test_damaged_or_unsupported_upload_leaves_no_original(tmp_path, data):
+    upload = io.BytesIO(data)
+    with pytest.raises((OSError, ValueError)):
+        imaging.ingest(upload, tmp_path, "invalid")
+    assert upload.tell() == 0
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
+def test_cutout_alpha_compositing_matches_explicit_mask():
+    ramp = np.arange(256, dtype=np.uint8)
+    rgba = Image.fromarray(np.stack((ramp[::-1], ramp, ramp // 2, ramp), axis=1)[None, ...])
+    reference = Image.new("RGB", rgba.size, "white")
+    reference.paste(rgba, mask=rgba.getchannel("A"))
+    result = imaging._to_rgb(rgba)
+    assert result.mode == "RGB" and result.tobytes() == reference.tobytes()
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (300, 500), (512, 512)])
+def test_quality_metrics_match_full_array_reductions(shape):
+    gray = np.random.default_rng(42).integers(0, 256, size=shape, dtype=np.uint8)
+    photo = Image.fromarray(gray)
+    padded = np.pad(gray.astype(np.float32), 1, mode="reflect")
+    lap = (-4 * padded[1:-1, 1:-1] + padded[:-2, 1:-1] + padded[2:, 1:-1]
+           + padded[1:-1, :-2] + padded[1:-1, 2:])
+    assert imaging.laplacian_variance(gray) == float(lap.var())
+    metrics = imaging.quality_metrics(photo, photo.size)
+    assert metrics["sharpness"] == imaging.sharpness_score(float(lap.var()))
+    assert metrics["brightness"] == round(float(gray.mean()) / 255, 3)
+    assert metrics["contrast"] == round(float(gray.std()) / 255, 3)
+    assert metrics["clipped_dark"] == round(float((gray < 10).mean()), 3)
+    assert metrics["clipped_bright"] == round(float((gray > 245).mean()), 3)
+
+
+def test_batch_decodes_each_distinct_upload_once(studio, tmp_path, monkeypatch):
+    from autolora import studio as service
+
+    photo = synthetic_photo(tmp_path / "kettle.jpg", size=(512, 384))
+    pid = studio.db.create_project("Kettle", "ohwx_tea", "kettle")["id"]
+    decoded = []
+
+    def track(*args, **kwargs):
+        decoded.append(kwargs["sha256"])
+        return imaging.ingest(*args, **kwargs)
+
+    monkeypatch.setattr(service, "ingest", track)
+    files = [(io.BytesIO(photo.read_bytes()), "first.jpg"), (tmp_path / "missing", "missing.jpg"),
+             (photo, "copy.jpg"), (io.BytesIO(b"bad"), "bad.jpg"), (io.BytesIO(b"bad"), "bad-copy.jpg")]
+    result = studio.import_files(pid, files, defer_finalize=False)
+    assert len(decoded) == len(set(decoded)) == 2
+    assert result["imported"] == result["duplicates"] == 1
+    assert [s["filename"] for s in result["skipped"]] == ["missing.jpg", "bad.jpg", "bad-copy.jpg"]
+    assert studio.db.images(pid)[0]["filename"] == "first.jpg"
+    assert studio.import_files(pid, [(photo, "later.jpg")], defer_finalize=False)["duplicates"] == 1
+    assert len(decoded) == 2
+
+
+def test_later_import_failure_still_finalizes_committed_photos(studio, tmp_path, monkeypatch):
+    pid = studio.db.create_project("Kettle", "ohwx_tea", "kettle")["id"]
+    photo = synthetic_photo(tmp_path / "kettle.jpg", size=(512, 384))
+    original = studio._commit_import
+    scheduled = []
+
+    def fail_later(project_id, staging, images, summary):
+        if summary["imported"]:
+            raise OSError("disk full")
+        original(project_id, staging, images, summary)
+
+    monkeypatch.setattr(studio, "_commit_import", fail_later)
+    monkeypatch.setattr(studio, "schedule_finalize", scheduled.append)
+    with pytest.raises(OSError, match="disk full"):
+        studio.import_files(pid, [(photo, f"photo{i}.jpg") for i in range(17)])
+    assert len(studio.db.images(pid)) == 1
+    assert scheduled == [pid]

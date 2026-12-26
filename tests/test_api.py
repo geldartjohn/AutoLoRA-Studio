@@ -444,3 +444,27 @@ def test_object_type_checked_before_creation_and_edit(client, label):
     assert rejected.status_code == 400
     assert client.get(url).json()["project"] == project
     assert client.patch(url, json={"class_word": "portrait lens"}).status_code == 200
+
+
+def test_project_and_recipe_projections_match_full_snapshot(client, ctx, monkeypatch):
+    from autolora import app, recipe
+
+    studio = app.S()
+    monkeypatch.setattr(studio, "gpu_vram_mb", lambda: None)
+    pid = client.post("/api/examples/car").json()["id"]
+    url = f"/api/projects/{pid}"
+    first, _, last = studio.db.images(pid)
+    studio.update_image(pid, first["id"], {"caption": "ohwx_fastback car at a café", "reviewed": True})
+    studio.update_image(pid, last["id"], {"included": False, "caption": ""})
+    images = studio.db.images(pid)
+    assert client.get(url).json()["images"] == studio.image_payload(images)
+    checks = recipe.preflight(studio.db.project(pid), images)
+    assert client.get(url + "/checks").json() == checks
+    current = client.get(url + "/recipe").json()
+    assert current["checks"] == checks and current["included"] == 2 and not current["stale"]
+    recipe.export_dataset(studio, ctx, pid)
+    assert not client.get(url + "/recipe").json()["stale"]
+    studio.update_image(pid, last["id"], {"caption": "This is excluded"})
+    assert not client.get(url + "/recipe").json()["stale"]
+    studio.update_image(pid, first["id"], {"caption": "ohwx_fastback car in daylight"})
+    assert client.get(url + "/recipe").json()["stale"]

@@ -102,7 +102,7 @@ From the AutoLoRA source folder run `./scripts/setup_ml.sh`. This installs PyTor
 
 ## Engineering notes
 
-The web process uses FastAPI, SQLite and a browser UI written in JavaScript modules. Optional PyTorch inference runs in a separate process. The [engineering guide](docs/engineering.md) covers the data flow, crop geometry, model boundaries and a repeatable CPU export benchmark.
+The web process uses FastAPI, SQLite and a browser UI written in JavaScript modules. Optional PyTorch inference runs in a separate process. The [engineering guide](docs/engineering.md) covers the data flow, crop geometry, model boundaries and reproducible CPU benchmarks for [project edits](docs/engineering.md#project-editing-performance) and [exports](docs/engineering.md#reproduce-the-export-benchmark).
 
 ## Contributing and license
 

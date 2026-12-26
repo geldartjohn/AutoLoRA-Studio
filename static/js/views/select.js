@@ -1,7 +1,7 @@
-import { api, clear, debounce, guard, h, icon, imageUrl, lazyImg, plural, progressBar, scoreClass } from '../lib.js';
+import { api, clear, debounce, guard, h, icon, imageUrl, lazyImg, photoList, plural, progressBar, scoreClass } from '../lib.js';
 import { loadSystem, projectTasks, reloadProject, reviewImages, state } from '../state.js';
 
-let root, body, matches = null, previewThreshold = null;
+let root, body, summary, sections, matches = null, previewThreshold = null;
 
 function mount(container) {
   root = container;
@@ -10,9 +10,20 @@ function mount(container) {
   const head = h('div', { class: 'view-head' }, h('div', null, h('h1', null, 'Review your product photos'),
     h('p', { class: 'muted' }, 'Click any photo to exclude or restore it. If every included photo shows your product, continue to Frame.')));
   body = h('div', { class: 'stack-lg' });
+  summary = h('div', { class: 'stack-lg' });
+  sections = ['In the dataset', 'Left out', 'Not scored'].map((title, index) => {
+    const hint = h('span', { class: 'muted' });
+    const grid = h('div', { class: index ? 'grid tiles dim' : 'grid tiles' });
+    const el = h('section', { hidden: true }, h('div', { class: 'section-head' }, h('h2', null, title), hint), grid);
+    return { el, hint, grid, tiles: photoList(root, tile, fillTile) };
+  });
+  clear(body, summary, sections.map(s => s.el));
   clear(root, head, body);
   load();
-  return () => { root = null; };
+  return () => {
+    for (const { tiles } of sections) tiles.disconnect();
+    root = body = summary = sections = matches = null;
+  };
 }
 
 const load = guard(async () => {
@@ -23,7 +34,7 @@ const load = guard(async () => {
   render();
 });
 
-function render() {
+function render(progressOnly = false) {
   if (!root || !matches) return;
   const sources = reviewImages();
   const blocks = [];
@@ -47,11 +58,13 @@ function render() {
   }
   if (!sources.length) {
     blocks.push(h('div', { class: 'empty' }, h('p', null, 'Import photos first.'), h('a', { class: 'btn', href: `#/p/${state.pid}/import` }, 'Go to Import')));
-    clear(body, blocks);
-    return;
+  } else {
+    if (matches.groups.length && !state.reviewIds) blocks.push(found());
+    if (matches.references.length && !state.reviewIds) blocks.push(controls(sources));
   }
-  if (matches.groups.length && !state.reviewIds) blocks.push(found());
-  finish(blocks, sources);
+  summary.hidden = blocks.length === 0;
+  clear(summary, blocks);
+  if (!progressOnly) renderGroups(sources);
 }
 
 function found() {
@@ -68,13 +81,6 @@ function found() {
     }, h('span', { class: 'subject-cover', style: { backgroundImage: `url(/api/projects/${state.pid}/images/${group.cover}/thumb)` } }),
     h('strong', null, plural(group.images, 'photo')),
     group.selected ? h('span', { class: 'badge ok' }, icon('check', 'sm'), 'Selected') : null))));
-}
-
-function finish(blocks, sources) {
-  const hasSelection = matches.references.length > 0;
-  if (hasSelection && !state.reviewIds) blocks.push(controls(sources));
-  blocks.push(...groups(sources, hasSelection));
-  clear(body, blocks);
 }
 
 function controls(sources) {
@@ -117,38 +123,51 @@ const commit = guard(async (pid, value) => {
   render();
 });
 
-function groups(sources, hasSelection) {
-  const threshold = matches.threshold;
-  const sorted = [...sources].sort((a, b) => state.reviewIds
-    ? (a.duplicate_of || a.id).localeCompare(b.duplicate_of || b.id)
-    : (b.identity_score ?? -1) - (a.identity_score ?? -1));
-  const inSet = sorted.filter(i => i.included);
-  const excluded = sorted.filter(i => !i.included);
-  const isScoredOrExcluded = i => i.identity_score !== null || i.include_mode === 'manual' || i.duplicate_of;
-  const out = excluded.filter(isScoredOrExcluded);
-  const unscored = excluded.filter(i => !isScoredOrExcluded(i));
-  const section = (title, hint, items, cls = '') => items.length ? h('section', null,
-    h('div', { class: 'section-head' }, h('h2', null, title), h('span', { class: 'muted' }, hint)),
-    h('div', { class: `grid tiles ${cls}` }, items.map(i => tile(i, threshold, hasSelection)))) : null;
-  return [
-    section('In the dataset', `${inSet.length} photos${hasSelection ? ' · best matches first' : ''}`, inSet),
-    section('Left out', 'Below the match threshold, duplicates, or excluded by you', out, 'dim'),
-    section('Not scored', 'Scan these photos or include them by hand', unscored, 'dim'),
+function renderGroups(sources) {
+  const sorted = [...sources];
+  if (state.reviewIds) sorted.sort((a, b) => (a.duplicate_of || a.id).localeCompare(b.duplicate_of || b.id));
+  else if (matches.references.length) sorted.sort((a, b) => (b.identity_score ?? -1) - (a.identity_score ?? -1));
+  const groups = [[], [], []];
+  for (const image of sorted) {
+    const scored = image.identity_score !== null || image.include_mode === 'manual' || image.duplicate_of;
+    groups[image.included ? 0 : scored ? 1 : 2].push(image);
+  }
+  const hints = [
+    plural(groups[0].length, 'photo') + (matches.references.length ? ' · best matches first' : ''),
+    'Below the match threshold, duplicates, or excluded by you',
+    'Scan these photos or include them by hand',
   ];
+  sections.forEach(({ el, hint, grid, tiles }, i) => {
+    if (hint.textContent !== hints[i]) hint.textContent = hints[i];
+    el.hidden = !groups[i].length;
+    tiles.sync(grid, groups[i]);
+  });
 }
 
-function tile(image, threshold, hasSelection) {
+function tile(image) {
+  const id = image.id;
+  return h('button', { class: image.included ? 'tile' : 'tile excluded', dataset: { id },
+    'aria-pressed': String(image.included), 'aria-label': image.filename,
+    title: image.included ? 'Click to exclude' : 'Click to include',
+    onclick: () => toggle(state.byId.get(id)) });
+}
+
+function fillTile(el, image) {
   const score = image.identity_score;
-  const el = h('button', { class: `tile ${image.included ? '' : 'excluded'}`, dataset: { id: image.id, score: score ?? -1, mode: image.include_mode },
-    'aria-pressed': String(image.included), title: image.included ? 'Click to exclude' : 'Click to include', onclick: () => toggle(image) },
-  lazyImg(imageUrl(state.pid, image, 'thumb'), image.filename),
-  h('div', { class: 'tile-badges' },
-    hasSelection && score !== null ? h('span', { class: `score ${scoreClass(score, threshold)}`, title: 'Similarity to the selected object' }, Math.round(score * 100)) : null,
+  const key = [score, image.include_mode, !!image.duplicate_of, matches.threshold, matches.references.length].join('/');
+  el.classList.toggle('would-out', previewThreshold !== null && (score ?? -1) < previewThreshold && image.include_mode === 'auto');
+  if (el.dataset.badges === key) return;
+  el.dataset.badges = key;
+  el.dataset.score = score ?? -1;
+  el.dataset.mode = image.include_mode;
+  if (!el.firstChild) el.append(lazyImg(imageUrl(state.pid, image), image.filename),
+    h('div', { class: 'tile-badges' }),
+    h('span', { class: 'tile-action' }, icon(image.included ? 'eyeoff' : 'eye')));
+  clear(el.querySelector('.tile-badges'),
+    matches.references.length && score !== null ? h('span', { class: `score ${scoreClass(score, matches.threshold)}`, title: 'Similarity to the selected object' }, Math.round(score * 100)) : null,
     image.include_mode === 'manual' ? h('span', { class: 'badge', title: 'Set by you' }, image.included ? 'Kept' : 'Removed') : null,
     state.reviewIds ? h('span', { class: 'badge' }, `Sharpness ${image.sharpness ?? '—'}`) : null,
-    image.duplicate_of ? h('span', { class: 'badge warn' }, 'Duplicate') : null),
-  h('span', { class: 'tile-action' }, icon(image.included ? 'eyeoff' : 'eye')));
-  return el;
+    image.duplicate_of ? h('span', { class: 'badge warn' }, 'Duplicate') : null);
 }
 
 const toggle = guard(async (image) => {
@@ -180,13 +199,15 @@ const resetManual = guard(async () => {
 
 const refreshMatches = debounce(() => { if (root) load(); }, 300);
 
-function onEvent(type, payload) {
+function onEvent(type, payload, changes) {
   if (!root) return;
-  if (type === 'refresh') refreshMatches();
-  else if (type === 'images') render();
-  else if (type === 'task' && ['subjects', 'download'].includes(payload.kind)) {
+  if (type === 'refresh') refreshMatches.flush();
+  else if (type === 'images') {
+    const fields = ['id', 'position', 'included', 'include_mode', 'duplicate_of', 'identity_score'];
+    if (!changes || fields.some(key => changes.has(key))) render();
+  } else if (type === 'task' && ['subjects', 'download'].includes(payload.kind)) {
     if (payload.status === 'completed') { loadSystem().then(() => refreshMatches()); }
-    render();
+    render(true);
   }
 }
 

@@ -1,4 +1,4 @@
-import { api, clear, confirmDialog, cropView, debounce, guard, h, icon, modal, plural, progressBar, toast } from '../lib.js';
+import { api, clear, confirmDialog, cropView, debounce, guard, h, icon, modal, photoList, plural, progressBar, toast } from '../lib.js';
 import { projectTasks, reviewImages, state } from '../state.js';
 
 const FILTERS = [
@@ -8,7 +8,7 @@ const FILTERS = [
   { id: 'edited', label: 'Edited', test: i => i.caption_status === 'edited' },
 ];
 
-let root, configEl, listEl, cards, filter = 'all', previewEl, runEl, previewResults = null, previewTaskId = null;
+let root, configEl, listEl, rowsEl, cards, filter = 'all', previewEl, runEl, previewResults = null, previewTaskId = null;
 
 const images = () => reviewImages().filter(i => i.included);
 const options = () => state.project.config.caption;
@@ -16,23 +16,25 @@ const options = () => state.project.config.caption;
 function mount(container) {
   root = container;
   filter = 'all';
-  cards = new Map();
+  cards = photoList(root, card, fillCard);
   previewResults = null;
   previewTaskId = null;
   configEl = h('aside', { class: 'caption-config' });
-  listEl = h('div', { class: 'caption-list' });
+  rowsEl = h('div', { class: 'caption-list' });
+  listEl = h('div', { class: 'caption-list' }, toolbar(), rowsEl, h('p', { class: 'muted empty-inline' }, 'Nothing here.'));
   clear(root,
     h('div', { class: 'view-head' },
       h('div', null, h('h1', null, 'Caption the dataset'),
         h('p', { class: 'muted' }, 'Describe the angle, setting and light. Leave the object’s defining details to the trigger word.'))),
-    images().length ? h('div', { class: 'caption-layout' }, configEl, listEl)
-      : h('div', { class: 'empty' }, h('p', null, 'No photos in the dataset yet.'), h('a', { class: 'btn', href: `#/p/${state.pid}/import` }, 'Import photos')));
+    h('div', { class: 'caption-layout' }, configEl, listEl),
+    h('div', { class: 'empty' }, h('p', null, 'No photos in the dataset yet.'), h('a', { class: 'btn', href: `#/p/${state.pid}/import` }, 'Import photos')));
   renderConfig();
   renderList();
   return () => {
     const active = listEl.querySelector('textarea:focus');
     active?.blur();
-    root = null;
+    cards.disconnect();
+    root = configEl = listEl = rowsEl = cards = previewEl = runEl = null;
     return Promise.allSettled([flushOptions.flush(), ...writes.values()]);
   };
 }
@@ -64,6 +66,8 @@ function readinessKey() {
   const cap = state.system.caption, worker = state.worker || {};
   return `${cap.ready}|${cap.backend}|${cap.problem}|${worker.state}|${worker.quantization}`;
 }
+
+const captionLabel = missing => missing ? `Caption ${plural(missing, 'photo')}` : 'All photos captioned';
 
 function renderConfig() {
   if (!configEl || !root) return;
@@ -101,7 +105,7 @@ function renderConfig() {
       runEl,
       h('div', { class: 'caption-actions' },
         h('button', { class: 'btn primary', disabled: !!task || !missing || !cap.ready, onclick: () => run('missing') },
-          icon('sparkle'), missing ? `Caption ${plural(missing, 'photo')}` : 'All photos captioned'),
+          icon('sparkle'), captionLabel(missing)),
         h('button', { class: 'btn sm', disabled: !!task || !cap.ready, onclick: preview, title: 'Try the current settings on 3 photos without saving' }, icon('eye'), 'Preview on 3'),
         h('button', { class: 'btn sm', disabled: !!task || !cap.ready, onclick: () => run('all') }, icon('refresh'), 'Recaption all')),
       previewEl)] : h('a', { class: 'btn', href: '#/settings/captions' }, icon('sparkle'), 'Set up auto-captioning'),
@@ -224,40 +228,68 @@ const preview = guard(async () => {
 
 // --- caption list -----------------------------------------------------------------
 
-function renderList() {
-  if (!listEl || !root) return;
-  const all = images();
-  const reviewed = all.filter(i => i.reviewed).length;
-  const test = FILTERS.find(f => f.id === filter).test;
-  const matches = all.filter(test);
-  cards = new Map();
-  clear(listEl,
-    h('div', { class: 'row between' },
-      h('div', { class: 'chips' }, FILTERS.map(f => h('button', { class: `chip ${filter === f.id ? 'on' : ''}`, onclick: () => { filter = f.id; renderList(); } },
-        f.label, h('span', { class: 'chip-count' }, all.filter(f.test).length)))),
-      h('div', { class: 'row' }, h('span', { class: 'small muted' }, `${reviewed}/${all.length} reviewed`),
-        h('button', { class: 'btn sm ghost', disabled: !all.some(i => i.caption && !i.reviewed), onclick: guard(async () => {
-          const ids = all.filter(i => i.caption && !i.reviewed).map(i => i.id);
-          await api(`/api/projects/${state.pid}/bulk`, { method: 'POST', body: { ids, action: 'review' } });
-        }) }, icon('check'), 'Mark all reviewed'))),
-    matches.map(card),
-    matches.length ? null : h('p', { class: 'muted empty-inline' }, 'Nothing here.'));
+function toolbar() {
+  return h('div', { class: 'row between' },
+    h('div', { class: 'chips' }, FILTERS.map(f => h('button', { class: 'chip', onclick: () => { filter = f.id; renderList(); } },
+      f.label, h('span', { class: 'chip-count' })))),
+    h('div', { class: 'row' }, h('span', { class: 'small muted' }),
+      h('button', { class: 'btn sm ghost', onclick: guard(async () => {
+        const ids = images().filter(i => i.caption && !i.reviewed).map(i => i.id);
+        await api(`/api/projects/${state.pid}/bulk`, { method: 'POST', body: { ids, action: 'review' } });
+      }) }, icon('check'), 'Mark all reviewed')));
 }
 
-function renderCounts() {
+function renderList() {
+  if (!root || !listEl) return;
   const all = images();
-  const chips = listEl?.querySelectorAll('.chips .chip-count') || [];
-  FILTERS.forEach((f, i) => { if (chips[i]) chips[i].textContent = all.filter(f.test).length; });
-  const reviewed = listEl?.querySelector('.row .small.muted');
-  if (reviewed) reviewed.textContent = `${all.filter(i => i.reviewed).length}/${all.length} reviewed`;
-  const reviewAll = listEl.querySelector('.row .btn');
-  if (reviewAll) reviewAll.disabled = !all.some(i => i.caption && !i.reviewed);
+  const test = FILTERS.find(f => f.id === filter).test;
+  listEl.parentElement.hidden = !all.length;
+  listEl.parentElement.nextElementSibling.hidden = !!all.length;
+  const editing = document.activeElement.closest('.caption-card')?.dataset.id;
+  const matches = all.filter(i => test(i) || i.id === editing);
+  cards.sync(rowsEl, matches);
+  rowsEl.hidden = !matches.length;
+  rowsEl.nextElementSibling.hidden = !!matches.length;
+  renderCounts(all);
+}
+
+function renderCounts(all = images()) {
+  let missing = 0, reviewed = 0, unreviewed = 0, edited = 0;
+  for (const image of all) {
+    if (!image.caption) missing++;
+    if (image.reviewed) reviewed++;
+    else if (image.caption) unreviewed++;
+    if (image.caption_status === 'edited') edited++;
+  }
+  const counts = { all: all.length, missing, unreviewed, edited };
+  const chips = listEl.firstChild.querySelectorAll('.chip');
+  FILTERS.forEach(({ id }, i) => {
+    chips[i].classList.toggle('on', filter === id);
+    const count = chips[i].lastChild;
+    if (count.textContent !== String(counts[id])) count.textContent = counts[id];
+  });
+  const summary = listEl.firstChild.querySelector('.small.muted');
+  const text = `${reviewed}/${all.length} reviewed`;
+  if (summary.textContent !== text) summary.textContent = text;
+  listEl.firstChild.querySelector('.btn').disabled = !unreviewed;
+  const action = configEl.querySelector('.caption-actions .primary');
+  if (action) {
+    const label = captionLabel(missing);
+    if (action.lastChild.textContent !== label) action.lastChild.textContent = label;
+    action.disabled = !missing || !!projectTasks('caption').length;
+  }
 }
 
 function card(image) {
-  const el = h('article', { class: 'caption-card', dataset: { id: image.id } });
-  fillCard(el, image);
-  cards.set(image.id, el);
+  const el = h('article', { class: 'caption-card', dataset: { id: image.id }, tabindex: 0,
+    onfocus: () => { cards.show(el); el.querySelector('textarea')?.focus(); },
+    onfocusout: e => {
+      // Keep a card that left the current filter until focus moves outside it.
+      if (filter === 'all' || el.contains(e.relatedTarget)) return;
+      queueMicrotask(() => {
+        if (root && el.isConnected && !el.contains(document.activeElement)) renderList();
+      });
+    } });
   return el;
 }
 
@@ -267,9 +299,11 @@ function fitBox(thumb, image) {
 }
 
 const writes = new Map();
+const updates = new WeakMap();
 function fillCard(el, image) {
+  if (updates.has(el)) return updates.get(el)(image);
+  el.removeAttribute('tabindex');
   const thumb = h('div', { class: 'crop-thumb', title: image.filename });
-  fitBox(thumb, image);
   const path = `/api/projects/${state.pid}/images/${image.id}`;
   let requested = image.caption;
   const status = h('span', { role: 'status' });
@@ -282,6 +316,10 @@ function fillCard(el, image) {
       if (writes.get(path) !== write) return;
       status.textContent = 'Saved';
       requested = data.caption;
+      if (document.activeElement !== text && text.value === caption && text.value !== data.caption) {
+        text.value = data.caption;
+        count.textContent = words(text.value);
+      }
     }).catch(error => {
       requested = null;
       status.textContent = 'Unsaved';
@@ -293,11 +331,12 @@ function fillCard(el, image) {
   const text = h('textarea', { value: image.caption, rows: 3, maxlength: 4000, class: image.caption ? '' : 'blank', 'aria-label': `Caption for ${image.filename}`,
     placeholder: 'No caption yet — write one or let the captioner fill it.',
     oninput: (e) => { status.textContent = 'Editing'; save(e.target.value); count.textContent = words(e.target.value); },
-    onblur: (e) => save.flush(e.target.value),
+    onblur: e => save.flush(e.target.value),
     onkeydown: async (e) => {
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         if (!e.target.value.trim()) return;
+        cards.show(el.nextElementSibling);
         const next = el.nextElementSibling?.querySelector('textarea');
         await save.flush(e.target.value, true);
         next?.focus();
@@ -307,19 +346,47 @@ function fillCard(el, image) {
   const reviewed = h('input', { type: 'checkbox', checked: image.reviewed, onchange: guard(async (e) => {
     await save.flush(text.value, e.target.checked);
   }) });
-  el.classList.toggle('reviewed', image.reviewed);
+  const badge = h('span', { class: 'badge soft' });
+  const dims = h('span');
   clear(el, h('button', { class: 'caption-thumb-wrap', title: 'Inspect ' + image.filename,
     'aria-label': 'Inspect ' + image.filename, onclick: () => modal({ title: image.filename, wide: true,
       body: h('img', { class: 'inspect', src: path + '/render', alt: image.filename }) }) }, thumb),
     h('div', { class: 'caption-body' }, text,
       h('div', { class: 'caption-meta' },
-        image.caption_status === 'auto' ? h('span', { class: 'badge soft' }, icon('sparkle', 'sm'), 'auto') : null,
-        image.caption_status === 'edited' ? h('span', { class: 'badge soft' }, 'edited') : null,
-        count, status,
-        image.crop ? h('span', null, `${image.crop.tw}×${image.crop.th}`) : null,
+        badge, count, status, dims,
         h('span', { class: 'spacer' }),
         state.system.caption.ready && h('button', { class: 'btn sm ghost', title: 'Regenerate this caption (optionally with an extra instruction)', onclick: () => regenerate(image) }, icon('refresh'), 'Redo'),
         h('label', { class: 'check small' }, reviewed, 'Reviewed'))));
+  // Update metadata in place, keeping focus, selection and unsaved drafts.
+  let cropKey, captionStatus;
+  const update = row => {
+    // Focus alone does not imply a local edit. A completed caption must
+    // reach an untouched field before blur or Review can save its old value.
+    if (text.value === requested && !writes.has(path) && text.value !== row.caption) {
+      text.value = requested = row.caption;
+      count.textContent = words(row.caption);
+      status.textContent = '';
+      el.classList.add('flash');
+    }
+    text.classList.toggle('blank', !row.caption);
+    reviewed.checked = row.reviewed;
+    el.classList.toggle('reviewed', row.reviewed);
+    el.classList.remove('busy');
+    if (captionStatus !== row.caption_status) {
+      captionStatus = row.caption_status;
+      badge.hidden = !['auto', 'edited'].includes(captionStatus);
+      clear(badge, captionStatus === 'auto' ? icon('sparkle', 'sm') : null, captionStatus);
+    }
+    const key = JSON.stringify(row.crop);
+    if (key !== cropKey) {
+      cropKey = key;
+      fitBox(thumb, row);
+      dims.textContent = row.crop ? `${row.crop.tw}×${row.crop.th}` : '';
+    }
+  };
+  el.addEventListener('animationend', () => el.classList.remove('flash'));
+  updates.set(el, update);
+  update(image);
 }
 
 function words(text) { const n = (text || '').trim() ? text.trim().split(/\s+/).length : 0; return n ? `${n} words` : ''; }
@@ -331,7 +398,7 @@ function regenerate(image) {
       try {
         await flushOptions.flush();
         await api(`/api/projects/${state.pid}/captions/run`, { method: 'POST', body: { ids: [image.id], extra: extra.value } });
-        cards.get(image.id)?.classList.add('busy');
+        cards?.nodes.get(image.id)?.classList.add('busy');
       } catch (error) { toast(error.message, 'error'); return false; }
     } }] });
   setTimeout(() => extra.focus(), 30);
@@ -346,20 +413,10 @@ function onEvent(type, payload) {
     let structural = false;
     for (const row of payload) {
       if (state.reviewIds && !state.reviewIds.has(row.id)) continue;
-      const el = cards.get(row.id);
-      if (!el) { if (row.included && test(row)) structural = true; continue; }
-      if (!row.included) { structural = true; continue; }
-      const textarea = el.querySelector('textarea');
-      if (document.activeElement === textarea) {
-        // Don't fight the user's typing; only refresh the review state.
-        el.classList.toggle('reviewed', row.reviewed);
-        el.querySelector('input[type=checkbox]').checked = row.reviewed;
-        continue;
-      }
-      const changed = textarea.value !== row.caption;
-      fillCard(el, row);
-      el.classList.remove('busy');
-      if (changed) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
+      const el = cards.nodes.get(row.id);
+      const visible = row.included && (test(row) || el?.contains(document.activeElement));
+      if (!!el !== !!visible) { structural = true; break; }
+      if (el) cards.update(row);
     }
     if (structural) renderList(); else renderCounts();
     if (!projectTasks('caption').length && !configEl.contains(document.activeElement)
@@ -367,17 +424,7 @@ function onEvent(type, payload) {
   } else if (type === 'project-meta') {
     renderConfig();
   } else if (type === 'refresh') {
-    // A delayed import finalization must not destroy a draft or its caret.
-    const editing = listEl.querySelector('textarea:focus');
-    if (editing) {
-      const view = listEl;
-      editing.addEventListener('blur', () => {
-        setTimeout(() => {
-          if (root && view === listEl && !listEl.contains(document.activeElement)) renderList();
-        }, 200);
-      }, { once: true });
-      renderCounts();
-    } else renderList();
+    renderList();
     if (!configEl.contains(document.activeElement)) renderConfig();
   } else if (type === 'task' && payload.kind === 'caption' && payload.project_id === state.pid) {
     if (payload.id === previewTaskId && payload.status === 'completed') {
@@ -385,7 +432,7 @@ function onEvent(type, payload) {
       previewTaskId = null;
     }
     if (payload.status === 'failed') toast(payload.error, 'error');
-    if (['completed', 'failed', 'cancelled'].includes(payload.status)) { renderConfig(); for (const el of cards.values()) el.classList.remove('busy'); }
+    if (['completed', 'failed', 'cancelled'].includes(payload.status)) { renderConfig(); for (const el of cards.nodes.values()) el.classList.remove('busy'); }
     else renderRun();
   } else if (type === 'worker' || type === 'system') {
     if (readinessKey() !== readiness && !configEl?.contains(document.activeElement)) renderConfig();

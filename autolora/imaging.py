@@ -40,20 +40,26 @@ def is_supported(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_EXTENSIONS and not path.name.startswith(".")
 
 
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def file_sha256(path: Path | BinaryIO) -> str:
+    """Hash a file with a reusable buffer. Rewind caller-owned uploads for ingestion."""
+    if isinstance(path, (str, os.PathLike)):
+        with open(path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    path.seek(0)
+    try:
+        return hashlib.file_digest(path, "sha256").hexdigest()
+    finally:
+        path.seek(0)
 
 
 def _to_rgb(image: Image.Image) -> Image.Image:
     # Transparent product cutouts also arrive as RGB PNGs with a color key.
     if image.has_transparency_data:
-        rgba = image.convert("RGBA")
+        # Pillow can use the RGBA image itself as the mask. On a 12 MP
+        # cutout this avoids a 48 MB pixel copy and a 12 MB alpha plane.
+        rgba = image if image.mode == "RGBA" else image.convert("RGBA")
         canvas = Image.new("RGB", rgba.size, (255, 255, 255))
-        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        canvas.paste(rgba, mask=rgba)
         return canvas
     return image if image.mode == "RGB" else image.convert("RGB")
 
@@ -102,16 +108,14 @@ def dhash(image: Image.Image) -> str:
     """Perceptual signature: horizontal + vertical difference hashes (64 bits
     each) plus the mean colour, as 38 hex chars. Two directions and colour
     keep flat or gradient-like images from colliding."""
-    gray = np.asarray(image.convert("L").resize((9, 9), Image.Resampling.BILINEAR), dtype=np.int16)
-    horizontal = (gray[:8, 1:] > gray[:8, :-1]).flatten()
-    vertical = (gray[1:, :8] > gray[:-1, :8]).flatten()
+    gray = np.asarray(image.convert("L").resize((9, 9), Image.Resampling.BILINEAR))
+    horizontal = gray[:8, 1:] > gray[:8, :-1]
+    vertical = gray[1:, :8] > gray[:-1, :8]
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     mean = np.asarray(rgb.resize((8, 8), Image.Resampling.BILINEAR)).reshape(-1, 3).mean(axis=0)
 
-    def pack(bits) -> int:
-        return int.from_bytes(np.packbits(bits).tobytes(), "big")
-
-    return f"{pack(horizontal):016x}{pack(vertical):016x}" + "".join(f"{int(c):02x}" for c in mean)
+    bits = np.packbits((horizontal, vertical))
+    return bits.tobytes().hex() + mean.astype(np.uint8).tobytes().hex()
 
 
 def parse_signature(value: str | None) -> tuple[int, int, tuple[int, int, int] | None]:
@@ -124,9 +128,17 @@ def parse_signature(value: str | None) -> tuple[int, int, tuple[int, int, int] |
 
 def laplacian_variance(gray: np.ndarray) -> float:
     # Reflect the border, so the four-neighbor Laplacian works even on tiny photos.
-    g = np.pad(gray.astype(np.float32), 1, mode="reflect")
-    lap = -4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
-    return float(lap.var())
+    g = np.pad(gray, 1, mode="reflect")
+    # Keep the padded photo at native bit depth and reuse one signed work array.
+    lap = g[1:-1, 1:-1].astype(np.float32)
+    lap *= -4
+    lap += g[:-2, 1:-1]
+    lap += g[2:, 1:-1]
+    lap += g[1:-1, :-2]
+    lap += g[1:-1, 2:]
+    lap -= lap.mean()
+    np.square(lap, out=lap)
+    return float(lap.mean())
 
 
 def sharpness_score(variance: float) -> int:
@@ -137,12 +149,16 @@ def sharpness_score(variance: float) -> int:
 def quality_metrics(preview: Image.Image, full_size: tuple[int, int]) -> dict:
     gray_image = preview.convert("L")
     gray_image.thumbnail((512, 512), Image.Resampling.BILINEAR)
-    gray = np.asarray(gray_image)
-    variance = laplacian_variance(gray)
-    mean = float(gray.mean()) / 255
-    std = float(gray.std()) / 255
-    dark = float((gray < 10).mean())
-    bright = float((gray > 245).mean())
+    variance = laplacian_variance(np.asarray(gray_image))
+    # Use one 256-bin histogram instead of several full-frame reductions.
+    histogram = np.asarray(gray_image.histogram())
+    levels = np.arange(256, dtype=np.float64)
+    count = gray_image.width * gray_image.height
+    intensity = float(histogram @ levels) / count
+    mean = intensity / 255
+    std = math.sqrt(float(histogram @ (levels - intensity) ** 2) / count) / 255
+    dark = float(histogram[:10].sum()) / count
+    bright = float(histogram[246:].sum()) / count
     sharp = sharpness_score(variance)
     flags = []
     if sharp < 35:
@@ -168,13 +184,36 @@ def save_jpeg(image: Image.Image, path: Path, quality=86) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def ingest(source: Path, project_dir: Path, image_id: str, *, move=False, sha256=None) -> dict:
-    """Store an original, write preview/thumbnail and compute metrics."""
-    source = Path(source)
+def ingest(source: Path | BinaryIO, project_dir: Path, image_id: str, *, move=False, sha256=None) -> dict:
+    """Store an original and compute previews and metrics. Only path inputs are movable."""
     sha256 = sha256 or file_sha256(source)
+    if isinstance(source, (str, os.PathLike)):
+        return _ingest_path(Path(source), project_dir, image_id, move, sha256)
+
+    # Copy once, directly to staging, and give Pillow its own file handle.
+    # Some decoders retain and later close streams for multi-frame images.
+    staged = project_dir / "originals" / f"{image_id}.upload"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    source.seek(0)
+    upload = staged.open("xb")
+    try:
+        with upload:
+            shutil.copyfileobj(source, upload, length=256 * 1024)
+        return _ingest_path(staged, project_dir, image_id, True, sha256)
+    finally:
+        source.seek(0)
+        staged.unlink(missing_ok=True)
+
+
+def _ingest_path(source: Path, project_dir: Path, image_id: str, move: bool, sha256: str) -> dict:
     preview, full = open_scaled(source, PREVIEW_SIZE)
     try:
         image_format = preview.info.get("source_format") or source.suffix.lstrip(".").upper()
+        extension = {"JPEG": ".jpg", "MPO": ".jpg"}.get(image_format, f".{image_format.lower()}")
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {image_format}. Try a JPEG or PNG copy.")
+        if is_supported(source):
+            extension = source.suffix.lower()
         preview.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE), Image.Resampling.LANCZOS, reducing_gap=2.0)
         save_jpeg(preview, project_dir / "previews" / f"{image_id}.jpg", quality=88)
         quality = quality_metrics(preview, full)
@@ -184,7 +223,6 @@ def ingest(source: Path, project_dir: Path, image_id: str, *, move=False, sha256
         signature = dhash(preview)
     finally:
         preview.close()
-    extension = source.suffix.lower() if is_supported(source) else ".img"
     original = project_dir / "originals" / f"{image_id}{extension}"
     original.parent.mkdir(parents=True, exist_ok=True)
     if move:

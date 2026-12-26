@@ -9,15 +9,24 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
 from . import framing, models
 from .captions.prompts import subject_name
 from .captions.service import CaptionService
-from .db import DEFAULT_PROJECT_CONFIG, Database, new_id, safe_id, validate_object_type
+from .db import (
+    DEFAULT_PROJECT_CONFIG,
+    Database,
+    decode_image_json,
+    new_id,
+    safe_id,
+    validate_object_type,
+)
 from .events import bus
 from .imaging import file_sha256, ingest, is_supported, parse_signature
 from .subjects import centroid, cluster_embeddings
@@ -25,6 +34,9 @@ from .tasks import TaskManager
 
 PROJECT_FOLDERS = ("originals", "previews", "thumbs", "exports")
 MAX_FOLDER_FILES = 5000
+BROWSER_COLUMNS = ("id", "filename", "width", "height", "included", "include_mode", "duplicate_of",
+                   "identity_score", "crop", "crop_mode", "caption", "caption_status", "reviewed",
+                   "quality", "position", "sha256")
 
 
 class Studio:
@@ -77,7 +89,10 @@ class Studio:
         return max((g["memory_mb"] for g in gpus), default=None)
 
     # --- serialization ----------------------------------------------------------------
-    def image_payload(self, images: list[dict]) -> list[dict]:
+    def browser_images(self, project_id: str, ids=None) -> list[dict]:
+        return self.image_payload(self.db.iter_images(project_id, ids, columns=BROWSER_COLUMNS))
+
+    def image_payload(self, images: Iterable[dict]) -> list[dict]:
         payload = []
         for image in images:
             warnings = framing.crop_warnings(image, image["crop"]) if image["crop"] else []
@@ -100,26 +115,42 @@ class Studio:
         return payload
 
     def publish_images(self, project_id: str, ids: list[str]):
-        if not ids:
+        if not ids or not bus.has_subscribers():
             return
-        rows = self.image_payload(self.db.images(project_id, ids))
+        rows = self.browser_images(project_id, ids)
         bus.publish("images", project_id=project_id, images=rows)
 
     def publish_refresh(self, project_id: str, reason: str = ""):
         bus.publish("refresh", project_id=project_id, reason=reason)
 
     # --- import ---------------------------------------------------------------------
-    def _prepare_image(self, project_id: str, staging: Path, path: Path, filename: str, move: bool) -> dict:
-        """Workers prepare unique files. Only the caller publishes them, in input order."""
-        try:
-            sha = file_sha256(path)
+    def _prepare_batch(self, project_id: str, staging: Path, batch: list, move: bool) -> list[dict]:
+        """Hash in parallel, then decode one copy of each file in input order."""
+        def prepare(path, sha):
             if self.db.one("SELECT 1 FROM images WHERE project_id=? AND sha256=?", (project_id, sha)):
                 return {"duplicate": True}
             image_id = new_id()
             meta = ingest(path, staging, image_id, move=move, sha256=sha)
-            return {"id": image_id, "filename": filename[:200], "project_id": project_id, **meta}
-        except Exception as exc:
-            return {"filename": filename, "error": str(exc) or exc.__class__.__name__}
+            return {"id": image_id, "project_id": project_id, **meta}
+
+        hashes = [self.pool.submit(file_sha256, path) for path, _ in batch]
+        unique = {}
+        for (path, _), digest in zip(batch, hashes):
+            if digest.exception() is None:
+                sha = digest.result()
+                if sha not in unique:
+                    unique[sha] = self.pool.submit(prepare, path, sha)
+
+        images = []
+        for (_, filename), digest in zip(batch, hashes):
+            try:
+                # The commit step checks each hash again in one transaction.
+                # Its first occurrence wins, including across concurrent imports.
+                image = unique[digest.result()].result()
+                images.append({**image, "filename": filename[:200]})
+            except Exception as exc:
+                images.append({"filename": filename, "error": str(exc) or exc.__class__.__name__})
+        return images
 
     def _commit_import(self, project_id: str, staging: Path, images: list[dict], summary: dict):
         """Commit one bounded batch. Remove promoted files if the transaction fails."""
@@ -155,30 +186,37 @@ class Studio:
                 path.unlink(missing_ok=True)
             raise
 
-    def import_files(self, project_id: str, files: list[tuple[Path, str]], *, move=False, ctx=None,
+    def import_files(self, project_id: str, files: list[tuple[Path | BinaryIO, str]], *, move=False, ctx=None,
                      defer_finalize=True) -> dict:
         """Ingest ordered (path, display name) pairs in parallel with bounded pending work."""
         self.db.project(project_id)
         directory = self.project_dir(project_id)
         summary = {"imported": 0, "duplicates": 0, "skipped": [], "ids": []}
         batch_size = 16
-        for start in range(0, len(files), batch_size):
-            if ctx is not None and ctx.cancelled:
-                break
-            batch = files[start:start + batch_size]
-            before = summary["imported"]
-            with tempfile.TemporaryDirectory(prefix=".import-", dir=directory) as temp:
-                staging = Path(temp)
-                futures = [self.pool.submit(self._prepare_image, project_id, staging, path, name, move)
-                           for path, name in batch]
-                images = [future.result() for future in futures]
+        committed = 0
+        try:
+            for start in range(0, len(files), batch_size):
                 if ctx is not None and ctx.cancelled:
                     break
-                self._commit_import(project_id, staging, images, summary)
-            self.publish_images(project_id, summary["ids"][before:])
-            if ctx is not None:
-                ctx.update(progress=start + len(batch), total=len(files),
-                           message=f"Imported {summary['imported']} · {summary['duplicates']} duplicates")
+                batch = files[start:start + batch_size]
+                before = summary["imported"]
+                with tempfile.TemporaryDirectory(prefix=".import-", dir=directory) as temp:
+                    staging = Path(temp)
+                    images = self._prepare_batch(project_id, staging, batch, move)
+                    if ctx is not None and ctx.cancelled:
+                        break
+                    self._commit_import(project_id, staging, images, summary)
+                committed = summary["imported"]
+                self.publish_images(project_id, summary["ids"][before:])
+                if ctx is not None:
+                    ctx.update(progress=start + len(batch), total=len(files),
+                               message=f"Imported {summary['imported']} · {summary['duplicates']} duplicates")
+        except Exception:
+            # A later batch can fail after earlier photos are visible. Run the
+            # same duplicate and match checks on those committed photos.
+            if committed and defer_finalize:
+                self.schedule_finalize(project_id)
+            raise
         if summary["imported"] and ctx is None and defer_finalize:
             self.schedule_finalize(project_id)
         return summary
@@ -253,7 +291,9 @@ class Studio:
                 del self._finalize_timers[project_id]
         try:
             self.mark_near_duplicates(project_id)
-            self.refresh_identity(project_id)
+            # New imports already have a center crop. Their scores and detection
+            # boxes are computed when scanning finishes.
+            self._apply_saved_scores(project_id)
             self.queue_subject_scan(project_id)
         except KeyError:
             return  # project deleted meanwhile
@@ -306,11 +346,11 @@ class Studio:
             return None  # An older project needs its object type corrected.
         model = models.subject_embedding(project["class_word"])
         skip = self._subject_skip[project_id].setdefault(model, set())
-        if all(i["id"] in skip for i in self._unscanned_subjects(project_id, model)):
-            return None
         if not models.subject_models_installed(self.data_dir) or \
                 not Path(self.db.settings().get("caption_python") or "").is_file():
             return None  # the Select step offers the download / a manual scan instead
+        if all(i["id"] in skip for i in self._unscanned_subjects(project_id, model)):
+            return None
         try:
             return self.tasks.submit("subjects", lambda ctx: self.scan_subjects(ctx, project_id, automatic=True),
                                      project_id=project_id, label="Match objects")
@@ -337,44 +377,48 @@ class Studio:
         class_word = validate_object_type(self.db.project(project_id)["class_word"])
         model = models.subject_embedding(class_word)
         skip = self._subject_skip[project_id].setdefault(model, set())
-        todo = self.db.images(project_id) if rescan else \
+        todo = self.db.images(project_id, columns=("id",)) if rescan else \
             [i for i in self._unscanned_subjects(project_id, model) if not (automatic and i["id"] in skip)]
         attempted, failed = set(), 0
-        while todo and self.subject_key(project_id) == model:
-            ctx.update(progress=len(attempted), total=len(attempted) + len(todo), message="Matching objects",
-                       force=True)
-            items = [{"id": i["id"], "image": str(directory / "previews" / f"{i['id']}.jpg")} for i in todo]
-            rows = []
-            try:
-                for image_id, vector, error, *detection in self.captions.embed(ctx, items, class_word):
-                    attempted.add(image_id)
-                    if error:
-                        failed += 1
-                        skip.add(image_id)
-                        print(f"subject embedding failed for {image_id}: {error}")
-                    else:
-                        skip.discard(image_id)
-                        box = detection[0] if detection else None
-                        rows.append((image_id, project_id, model, vector.tobytes(), json.dumps(box) if box else None))
-                    ctx.update(progress=len(attempted), message=f"Scanned {len(attempted)} photos")
-            except BaseException:
-                # Worker failure or cancel: don't restart automatically on every import or slider move.
-                skip.update(i["id"] for i in todo if i["id"] not in attempted)
-                raise
-            finally:
-                with self.db.tx() as conn:
-                    conn.executemany("INSERT OR REPLACE INTO subjects (image_id, project_id, model, embedding, box) "
-                                     "SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM images WHERE id=?)",
-                                     [(*row, row[0]) for row in rows])
-            if ctx.cancelled:
-                skip.update(i["id"] for i in todo if i["id"] not in attempted)
-            ctx.check()
-            # Photos imported while this scan ran; failed ones are not retried here.
-            todo = [i for i in self._unscanned_subjects(project_id, model)
-                    if i["id"] not in attempted and i["id"] not in skip]
-        self.recluster_subjects(project_id)
-        self.refresh_identity(project_id)
-        self.publish_refresh(project_id, "subjects")
+        try:
+            while todo and self.subject_key(project_id) == model:
+                ctx.update(progress=len(attempted), total=len(attempted) + len(todo), message="Matching objects",
+                           force=True)
+                items = [{"id": i["id"], "image": str(directory / "previews" / f"{i['id']}.jpg")} for i in todo]
+                rows = []
+                try:
+                    for image_id, vector, error, *detection in self.captions.embed(ctx, items, class_word):
+                        attempted.add(image_id)
+                        if error:
+                            failed += 1
+                            skip.add(image_id)
+                            print(f"subject embedding failed for {image_id}: {error}")
+                        else:
+                            skip.discard(image_id)
+                            box = detection[0] if detection else None
+                            rows.append((image_id, project_id, model, vector.tobytes(), json.dumps(box) if box else None))
+                        ctx.update(progress=len(attempted), message=f"Scanned {len(attempted)} photos")
+                except BaseException:
+                    # Worker failure or cancel: don't restart automatically on every import or slider move.
+                    skip.update(i["id"] for i in todo if i["id"] not in attempted)
+                    raise
+                finally:
+                    with self.db.tx() as conn:
+                        conn.executemany("INSERT OR REPLACE INTO subjects (image_id, project_id, model, embedding, box) "
+                                         "SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM images WHERE id=?)",
+                                         ((*row, row[0]) for row in rows))
+                if ctx.cancelled:
+                    skip.update(i["id"] for i in todo if i["id"] not in attempted)
+                ctx.check()
+                # Photos imported while this scan ran; failed ones are not retried here.
+                todo = [i for i in self._unscanned_subjects(project_id, model)
+                        if i["id"] not in attempted and i["id"] not in skip]
+        finally:
+            # Even a cancelled worker may have produced useful embeddings.
+            # Keep their groups and scores in sync before returning to Select.
+            self.recluster_subjects(project_id)
+            self.refresh_identity(project_id)
+            self.publish_refresh(project_id, "subjects")
         return {"images": len(attempted) - failed, "failed": failed}
 
     def mark_near_duplicates(self, project_id: str):
@@ -384,14 +428,20 @@ class Studio:
                              "WHERE project_id=? ORDER BY position", (project_id,))
         if not rows:
             return
-        parsed = [parse_signature(r["dhash"]) for r in rows]
+        # Equal nonempty signatures have identical neighbors. Compare each
+        # signature once, then rank every original photo in the merged groups.
+        indices = {}
+        for row in rows:
+            if row["dhash"]:
+                indices.setdefault(row["dhash"], len(indices))
+        parsed = [parse_signature(value) for value in indices]
         horizontal = np.array([p[0] for p in parsed], dtype=np.uint64)
         vertical = np.array([p[1] for p in parsed], dtype=np.uint64)
         colors = np.array([p[2] or (0, 0, 0) for p in parsed], dtype=np.int16)
         has_color = np.array([p[2] is not None for p in parsed])
         ones = np.bitwise_count(horizontal) + np.bitwise_count(vertical)
         structured = (ones >= 16) & (ones <= 112)  # near-constant hashes carry little evidence
-        parent = list(range(len(rows)))
+        parent = list(range(len(parsed)))
 
         def find(i):
             while parent[i] != i:
@@ -399,9 +449,7 @@ class Studio:
                 i = parent[i]
             return i
 
-        for i in range(1, len(rows)):
-            if not rows[i]["dhash"]:
-                continue
+        for i in range(1, len(parsed)):
             # Horizontal distance alone rules out most pairs. Only gather
             # vertical hashes and color triples for surviving candidates.
             dh = np.bitwise_count(horizontal[:i] ^ horizontal[i])
@@ -413,14 +461,15 @@ class Studio:
             close_color |= ~(has_color[candidates] & has_color[i])
             limit = np.where(structured[candidates] & structured[i], 4, 0)
             for j in candidates[(dh[candidates] <= limit) & (dv <= limit) & close_color]:
-                if rows[j]["dhash"]:
-                    parent[find(i)] = find(int(j))
+                parent[find(i)] = find(int(j))
         groups: dict[int, list[int]] = defaultdict(list)
-        for i in range(len(rows)):
-            groups[find(i)].append(i)
+        for i, row in enumerate(rows):
+            signature = row["dhash"]
+            group = find(indices[signature]) if signature else len(parsed) + i
+            groups[group].append(i)
 
         def rank(i):
-            quality = json.loads(rows[i]["quality"] or "{}")
+            quality = decode_image_json(rows[i]["quality"]) or {}
             return (rows[i]["width"] * rows[i]["height"], quality.get("sharpness", 0), -i)
 
         updates = []
@@ -439,24 +488,32 @@ class Studio:
         identity = project["config"]["identity"]
         model = models.subject_embedding(project["class_word"])
         references = set(identity.get("reference_images") or [])
-        rows = self.db.query("SELECT s.image_id, s.cluster, i.quality FROM subjects s JOIN images i ON i.id = s.image_id "
-                             "WHERE s.project_id=? AND s.model=? AND s.cluster IS NOT NULL",
-                             (project_id, model))
+        # One snapshot for the gallery and progress count. A scanned photo
+        # awaiting clustering has an embedding but no cluster number yet.
+        rows = self.db.conn().execute(
+            "SELECT s.image_id, s.cluster, CASE WHEN s.cluster IS NOT NULL THEN i.quality END "
+            "FROM images i LEFT JOIN subjects s ON s.image_id=i.id AND s.model=? "
+            "WHERE i.project_id=? ORDER BY s.rowid", (model, project_id))
         groups: dict[int, dict] = {}
-        for row in rows:
-            entry = groups.setdefault(row["cluster"], {"cluster": row["cluster"], "images": 0, "cover": None,
-                                                       "cover_quality": -1.0, "selected": False})
+        unscanned = 0
+        for iid, cluster, quality in rows:
+            if iid is None:
+                unscanned += 1
+                continue
+            if cluster is None:
+                continue
+            entry = groups.get(cluster)
+            if entry is None:
+                entry = groups[cluster] = {"cluster": cluster, "images": 0, "cover": None,
+                                           "cover_quality": -1.0, "selected": False}
             entry["images"] += 1
-            sharpness = json.loads(row["quality"] or "{}").get("sharpness") or 0
+            sharpness = (decode_image_json(quality) or {}).get("sharpness") or 0
             if sharpness > entry["cover_quality"]:
-                entry["cover"], entry["cover_quality"] = row["image_id"], sharpness
-            entry["selected"] |= row["image_id"] in references
+                entry["cover"], entry["cover_quality"] = iid, sharpness
+            entry["selected"] |= iid in references
         ordered = sorted(groups.values(), key=lambda group: -group["images"])
         for group in ordered:
             del group["cover_quality"]
-        unscanned = self.db.one(
-            "SELECT COUNT(*) FROM images i LEFT JOIN subjects s ON s.image_id=i.id AND s.model=? "
-            "WHERE i.project_id=? AND s.image_id IS NULL", (model, project_id))[0]
         return {"groups": ordered, "references": sorted(references), "unscanned": unscanned,
                 "threshold": identity["threshold"],
                 "default_threshold": DEFAULT_PROJECT_CONFIG["identity"]["threshold"],
@@ -498,12 +555,33 @@ class Studio:
                 raise ValueError("Match threshold must be between 0.1 and 0.9.")
             identity["threshold"] = value
         self.db.update_project(project_id, config={"identity": identity})
-        self.refresh_identity(project_id)
-        self.queue_subject_scan(project_id)
+        if "reference_images" in identity:
+            self.refresh_identity(project_id, reframe=False)
+        else:
+            self._apply_saved_scores(project_id)
+        result = self.subject_groups(project_id)
+        if result["unscanned"] and result["subjects_ready"]:
+            self.queue_subject_scan(project_id)
         self.publish_refresh(project_id, "identity")
-        return self.subject_groups(project_id)
+        return result
 
-    def refresh_identity(self, project_id: str):
+    def _apply_saved_scores(self, project_id: str):
+        """Changing strictness doesn't change the embeddings, groups or crop geometry."""
+        with self.db.tx() as conn:
+            threshold = self.db.project(project_id)["config"]["identity"]["threshold"]
+            scored = conn.execute("SELECT 1 FROM images WHERE project_id=? AND identity_score IS NOT NULL LIMIT 1",
+                                  (project_id,)).fetchone()
+            # No scores yet means all unique photos are eligible. Once a group
+            # is selected, photos waiting for a score stay out until the scan.
+            cutoff = threshold if scored else -1
+            conn.execute("""
+                UPDATE images SET included=(duplicate_of IS NULL AND COALESCE(identity_score, -1) >= ?),
+                                  updated_at=?
+                WHERE project_id=? AND include_mode='auto'
+                  AND included != (duplicate_of IS NULL AND COALESCE(identity_score, -1) >= ?)
+            """, (cutoff, time.time(), project_id, cutoff))
+
+    def refresh_identity(self, project_id: str, *, reframe=True):
         """Match the closest selected view. Preserve manual inclusion choices."""
         with self.db.tx() as conn:
             project = self.db.project(project_id)
@@ -527,17 +605,19 @@ class Studio:
                 if anchors:
                     matrix = np.stack(anchors)
                     scores = {iid: round(float((matrix @ v).max()), 4) for iid, v in vectors.items()}
-            boxes = self._subject_boxes(project)
+            boxes = self._subject_boxes(project) if reframe else {}
             resolution = project["config"]["resolution"]
-            for image in conn.execute("SELECT id, included, include_mode, duplicate_of, identity_score, "
-                                      "width, height, crop, crop_mode FROM images WHERE project_id=?", (project_id,)):
+            columns = "id, included, include_mode, duplicate_of, identity_score"
+            if reframe:
+                columns += ", width, height, crop, crop_mode"
+            for image in conn.execute(f"SELECT {columns} FROM images WHERE project_id=?", (project_id,)):
                 score = scores.get(image["id"])
                 fields = {}
                 if score != image["identity_score"]:
                     fields["identity_score"] = score
-                if image["crop_mode"] == "auto":
+                if reframe and image["crop_mode"] == "auto":
                     crop = framing.automatic_crop(image["width"], image["height"], resolution, boxes.get(image["id"]))
-                    if not image["crop"] or crop != json.loads(image["crop"]):
+                    if not image["crop"] or crop != decode_image_json(image["crop"]):
                         fields["crop"] = crop
                 if image["include_mode"] == "auto":
                     matches = not scores or (score is not None and score >= threshold)
@@ -553,14 +633,15 @@ class Studio:
             project = self.db.project(project_id)
             resolution = int(project["config"]["resolution"])
             boxes = self._subject_boxes(project)
-            for image in self.db.images(project_id, ids):
+            for image in self.db.images(project_id, ids, columns=("id", "width", "height", "crop_mode", "crop")):
                 if only_missing and image["crop"] is not None:
                     continue
                 if image["crop_mode"] == "manual" and not reset:
                     continue
                 crop = framing.automatic_crop(image["width"], image["height"], resolution, boxes.get(image["id"]))
-                self.db.update_image(image["id"], conn, crop=crop, crop_mode="auto")
-                updated.append(image["id"])
+                if crop != image["crop"] or image["crop_mode"] != "auto":
+                    self.db.update_image(image["id"], conn, crop=crop, crop_mode="auto")
+                    updated.append(image["id"])
         if publish and updated:
             if len(updated) > 40:
                 self.publish_refresh(project_id, "framing")
@@ -574,16 +655,32 @@ class Studio:
         # Exporters must never see the new resolution with half-retargeted crops.
         with self.db.tx() as conn:
             project = self.db.project(project_id)
+            if resolution == project["config"]["resolution"]:
+                return
             project["config"]["resolution"] = resolution
             conn.execute("UPDATE projects SET config=?, updated_at=? WHERE id=?",
                          (json.dumps(project["config"]), time.time(), project_id))
             boxes = self._subject_boxes(project)
-            for image in self.db.images(project_id):
-                if image["crop_mode"] == "manual" and image["crop"]:
-                    crop = framing.retarget(image["crop"], image["height"], resolution, width=image["width"])
+            # Reuse the encoded geometry for shots with identical dimensions.
+            # Manual crops and detections remain specific to each image.
+            centered = {}
+            changes = []
+            rows = conn.execute("SELECT id, width, height, crop_mode, CASE WHEN crop_mode='manual' THEN crop END "
+                                "FROM images WHERE project_id=?", (project_id,))
+            for iid, width, height, mode, manual in rows:
+                if mode == "manual" and manual:
+                    encoded = json.dumps(framing.retarget(json.loads(manual), height, resolution, width=width))
+                elif iid in boxes:
+                    encoded = json.dumps(framing.automatic_crop(width, height, resolution, boxes[iid]))
                 else:
-                    crop = framing.automatic_crop(image["width"], image["height"], resolution, boxes.get(image["id"]))
-                self.db.update_image(image["id"], conn, crop=crop)
+                    size = (width, height)
+                    if size not in centered:
+                        centered[size] = json.dumps(framing.center_crop(*size, resolution))
+                    encoded = centered[size]
+                changes.append((encoded, iid))
+            stamp = time.time()
+            conn.executemany("UPDATE images SET crop=?, updated_at=? WHERE id=?",
+                             ((crop, stamp, iid) for crop, iid in changes))
         self.publish_refresh(project_id, "resolution")
 
     def update_image(self, project_id: str, image_id: str, changes: dict) -> dict:
@@ -613,7 +710,7 @@ class Studio:
         return self.image_detail(project_id, image_id)
 
     def bulk(self, project_id: str, ids: list[str], action: str) -> dict:
-        ids = [image["id"] for image in self.db.images(project_id, ids)]
+        ids = [image["id"] for image in self.db.iter_images(project_id, ids, columns=("id",))]
         if not ids:
             return {"updated": 0}
         if action == "delete":
@@ -627,24 +724,27 @@ class Studio:
         if action not in mapping:
             raise ValueError("Unknown bulk action.")
         with self.db.tx() as conn:
-            for image_id in ids:
-                self.db.update_image(image_id, conn, **mapping[action])
+            fields = mapping[action]
+            assignments = ", ".join(f"{field}=?" for field in fields)
+            stamp = time.time()
+            conn.executemany(f"UPDATE images SET {assignments}, updated_at=? WHERE id=? AND project_id=?",
+                             ((*fields.values(), stamp, iid, project_id) for iid in ids))
             self.db.touch_project(project_id, conn)
         if action == "auto_include":
-            self.refresh_identity(project_id)
+            self._apply_saved_scores(project_id)
         self.publish_images(project_id, ids)
         return {"updated": len(ids)}
 
     def delete_images(self, project_id: str, ids: list[str]) -> dict:
         directory = self.project_dir(project_id)
-        images = self.db.images(project_id, ids)
+        images = self.db.images(project_id, ids, columns=("id", "file"))
+        removed = {image["id"] for image in images}
         with self.db.tx() as conn:
-            for image_id in ids:
-                conn.execute("DELETE FROM images WHERE id=? AND project_id=?", (image_id, project_id))
+            conn.executemany("DELETE FROM images WHERE id=? AND project_id=?", ((iid, project_id) for iid in removed))
             config = self.db.project(project_id)["config"]
             identity = config["identity"]
             references = identity.get("reference_images") or []
-            remaining = [image_id for image_id in references if image_id not in ids]
+            remaining = [image_id for image_id in references if image_id not in removed]
             if remaining != references:
                 identity["reference_images"] = remaining
                 conn.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(config), project_id))
@@ -655,7 +755,7 @@ class Studio:
             (directory / image["file"]).unlink(missing_ok=True)
         self.recluster_subjects(project_id)
         self.mark_near_duplicates(project_id)
-        self.refresh_identity(project_id)
+        self.refresh_identity(project_id, reframe=False)
         self.publish_refresh(project_id, "delete")
         return {"deleted": len(images)}
 
@@ -679,8 +779,9 @@ class Studio:
         with self.db.tx() as conn:
             starter = "A photo of " + subject_name(self.db.project(project_id))
             changed = []
-            for image in self.db.images(project_id, ids if sidecars is None else sidecars):
-                if not image["included"] or image["caption"].strip():
+            for image in self.db.images(project_id, ids if sidecars is None else sidecars,
+                                        columns=("id", "caption"), included_only=True):
+                if image["caption"].strip():
                     continue
                 image_id = image["id"]
                 caption = starter if sidecars is None else " ".join(sidecars[image_id].split())
@@ -697,8 +798,8 @@ class Studio:
             return {"changed": 0}
         changed = []
         with self.db.tx() as conn:
-            for image in self.db.images(project_id):
-                if not image["included"] or find not in image["caption"]:
+            for image in self.db.images(project_id, columns=("id", "caption"), included_only=True):
+                if find not in image["caption"]:
                     continue
                 caption = " ".join(image["caption"].replace(find, replace).split())
                 if len(caption) > 4000:

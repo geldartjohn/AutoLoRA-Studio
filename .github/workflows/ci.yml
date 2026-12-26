@@ -32,6 +32,9 @@ jobs:
       - name: Lint Python
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: uvx ruff@0.17.8 check autolora scripts tests
+      - name: Check the project benchmark on a small dataset
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: .venv/bin/python scripts/benchmark_project.py --images 40 --runs 2
       - name: Check shell scripts and JavaScript
         run: |
           for script in run.sh scripts/*.sh; do bash -n "$script"; done

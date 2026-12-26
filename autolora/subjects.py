@@ -32,19 +32,30 @@ def cluster_embeddings(embeddings: np.ndarray, threshold: float) -> np.ndarray:
     if not np.isfinite(norms).all() or (norms == 0).any():
         raise ValueError("Object embeddings must be finite, nonzero vectors.")
     vectors = embeddings / norms
-    # Update only the center that changed instead of stacking and normalizing
-    # every previous group again for each photo.
     sums = np.empty_like(vectors)
+    # A folder often contains a single item. If even the last shot resembles
+    # the first, test every shot against the running centroid in one pass.
+    # Reuse the sums buffer and leave borderline comparisons to the loop below.
+    if count >= 8 and vectors[0] @ vectors[-1] > threshold:
+        running = sums[:-1]
+        np.cumsum(vectors[:-1], axis=0, out=running)
+        dots = np.einsum("ij,ij->i", running, vectors[1:])
+        lengths = np.sqrt(np.einsum("ij,ij->i", running, running))
+        if (dots > (threshold + 1e-4) * lengths).all():
+            return np.zeros(count, dtype=np.int64)
+
+    # Only renormalize the group that changed.
     centers = np.empty_like(vectors)
     labels = np.empty(count, dtype=np.int64)
     groups = 0
     for index, vector in enumerate(vectors):
         if groups:
             similarities = centers[:groups] @ vector
-            best = int(np.argmax(similarities))
+            best = similarities.argmax()
             if similarities[best] >= threshold:
-                sums[best] += vector
-                centers[best] = sums[best] / np.linalg.norm(sums[best])
+                total = sums[best]
+                total += vector
+                centers[best] = total / np.sqrt(total @ total)
                 labels[index] = best
                 continue
         sums[groups] = centers[groups] = vector

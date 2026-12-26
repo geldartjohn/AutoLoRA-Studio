@@ -15,7 +15,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import islice
 from pathlib import Path
 
@@ -346,19 +347,23 @@ class CaptionService:
             status["problem"] = None if status["ready"] else "Set the server URL."
         return status
 
+    def _unchanged(self, project, original) -> bool:
+        """Check the crop, inclusion decision and object label for this request."""
+        db = self.app.db
+        try:
+            current = db.image(project["id"], original["id"])
+            current_project = db.project(project["id"])
+        except KeyError:
+            return False
+        return (all(current[key] == original[key] for key in ("caption", "caption_status", "reviewed", "crop", "included"))
+                and all(current_project[key] == project[key] for key in ("trigger", "class_word")))
+
     def _save_caption(self, project, original, caption) -> bool:
         """An edit made during inference always wins over a model result."""
         db = self.app.db
         pid, image_id = project["id"], original["id"]
         with db.tx() as conn:
-            try:
-                current = db.image(pid, image_id)
-                current_project = db.project(pid)
-            except KeyError:
-                return False
-            if any(current[key] != original[key] for key in ("caption", "caption_status", "reviewed", "crop", "included")):
-                return False
-            if any(current_project[key] != project[key] for key in ("trigger", "class_word")):
+            if not self._unchanged(project, original):
                 return False
             db.update_image(image_id, conn, caption=caption, caption_status="auto", reviewed=False)
             db.touch_project(pid, conn)
@@ -372,7 +377,9 @@ class CaptionService:
         settings = db.settings()
         project = db.project(project_id)
         validate_object_type(project["class_word"])
-        images = db.images(project_id, image_ids)
+        images = db.images(project_id, image_ids, columns=(
+            "id", "filename", "included", "crop", "caption", "caption_status", "reviewed",
+        ))
         if not images:
             raise ValueError("No images to caption.")
         total = len(images)
@@ -396,16 +403,20 @@ class CaptionService:
                     raise ValueError("Set the training crop in Frame before captioning this photo.")
                 return render_preview_crop(previews / f"{image['id']}.jpg", crop, int(settings["caption_image_size"]))
 
-            def accept(image_id, text, error):
+            def accept(image_id, text, error, changed=False):
                 nonlocal skipped
                 if ctx.cancelled:
                     return
-                if not error:
+                if not error and not changed:
                     try:
                         caption = clean_caption(text, project)
                     except ValueError as exc:
                         error = str(exc)
-                if error:
+                if changed:
+                    skipped += 1
+                    if preview:
+                        results[image_id] = {"error": "This photo changed while waiting for a caption."}
+                elif error:
                     failures.append(error)
                     if preview:
                         results[image_id] = {"error": error}
@@ -419,29 +430,44 @@ class CaptionService:
                            + (f" · {len(failures)} failed" if failures else "")
                            + (f" · {skipped} changed or removed" if skipped else ""))
 
-            def local_items():
-                # LocalWorker requests one batch at a time. Keep only that
-                # batch on disk and start inference as soon as it's ready.
-                for image in images:
-                    ctx.check()
-                    path = temp_dir / f"{image['id']}.jpg"
-                    try:
-                        with render(image) as picture:
-                            picture.save(path, "JPEG", quality=92)
-                    except Exception as exc:
-                        accept(image["id"], None, f"Could not prepare {image['filename']}: {exc}")
-                        continue
-                    yield {"id": image["id"], "image": str(path)}
-
             if settings["caption_backend"] == "openai":
-                self._run_openai(ctx, settings, images, system, prompt, render, accept)
+                self._run_openai(ctx, settings, project, images, system, prompt, render, accept)
             else:
-                self._run_local(ctx, settings, local_items(), system, prompt, temp_dir, accept)
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="caption-crop") as pool:
+                    items = self._local_items(pool, ctx, images, render, temp_dir, accept, settings["caption_batch_size"])
+                    self._run_local(ctx, settings, items, system, prompt, temp_dir, accept)
         ctx.check()
         if failures and len(failures) == len(images):
             raise RuntimeError(failures[0])
         return {"captioned": total - len(failures) - skipped, "failed": len(failures), "skipped": skipped,
                 "results": results if preview else None}
+
+    @staticmethod
+    def _local_items(pool, ctx, images, render, temp_dir, accept, batch_size):
+        """Overlap CPU cropping with inference. Only the active batch goes to disk."""
+        def encode(image):
+            ctx.check()
+            with render(image) as picture:
+                return encode_jpeg(picture)
+
+        # Cap speculative work even after an out-of-memory retry reduces the
+        # worker's batch size. Keep compressed crops, never decoded previews.
+        window = min(int(batch_size), 4)
+        pending = deque(pool.submit(encode, image) for image in images[:window])
+        for index, image in enumerate(images):
+            ctx.check()
+            encoded = pending.popleft()
+            if index + window < len(images):
+                pending.append(pool.submit(encode, images[index + window]))
+            path = temp_dir / f"{image['id']}.jpg"
+            try:
+                path.write_bytes(encoded.result())
+            except Exception as exc:
+                ctx.check()
+                accept(image["id"], None, f"Could not prepare {image['filename']}: {exc}")
+                continue
+            ctx.check()
+            yield {"id": image["id"], "image": str(path)}
 
     def _acquire(self, ctx, settings):
         self.worker.idle_seconds = int(settings["caption_idle_unload"])
@@ -486,17 +512,22 @@ class CaptionService:
         finally:
             worker.lock.release()
 
-    def _run_openai(self, ctx, settings, items, system, prompt, render, accept):
+    def _run_openai(self, ctx, settings, project, items, system, prompt, render, accept):
         max_tokens = int(settings["caption_max_tokens"])
         temperature = float(settings["caption_temperature"])
+        concurrency = int(settings["openai_concurrency"])
         with httpx.Client(timeout=httpx.Timeout(20, read=600), trust_env=False) as client, \
-                ThreadPoolExecutor(max_workers=int(settings["openai_concurrency"])) as pool:
+                ThreadPoolExecutor(max_workers=concurrency) as pool:
             def work(item):
                 if ctx.cancelled:
                     return item["id"], None, "cancelled"
                 try:
                     with render(item) as picture:
                         crop = encode_jpeg(picture)
+                    # A long queue can outlive the user's crop or exclusion
+                    # decision. Check again immediately before uploading.
+                    if not self._unchanged(project, item):
+                        return item["id"], None, None, True
                     if ctx.cancelled:
                         return item["id"], None, "cancelled"
                     return item["id"], openai_caption(client, settings, system, prompt, crop,
@@ -507,10 +538,15 @@ class CaptionService:
                 except Exception as exc:  # noqa: BLE001
                     return item["id"], None, str(exc) or exc.__class__.__name__
 
-            futures = [pool.submit(work, item) for item in items]
-            for future in as_completed(futures):
-                image_id, text, error = future.result()
-                if ctx.cancelled:
-                    continue
-                accept(image_id, text, error)
+            # Never enqueue a large folder all at once. Drain completed
+            # requests promptly and stop scheduling new ones on cancellation.
+            remaining = iter(items)
+            pending = {pool.submit(work, item) for item in islice(remaining, concurrency)}
+            while pending and not ctx.cancelled:
+                ready, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    ctx.check()
+                    accept(*future.result())
+                    if not ctx.cancelled and (item := next(remaining, None)) is not None:
+                        pending.add(pool.submit(work, item))
         ctx.check()

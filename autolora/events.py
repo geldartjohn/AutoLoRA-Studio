@@ -21,6 +21,10 @@ class EventBus:
         with self._lock:
             self._subscribers = {entry for entry in self._subscribers if entry[1] is not queue}
 
+    def has_subscribers(self) -> bool:
+        with self._lock:
+            return bool(self._subscribers)
+
     def publish(self, event_type: str, **payload) -> None:
         with self._lock:
             subscribers = list(self._subscribers)

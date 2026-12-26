@@ -18,6 +18,7 @@ import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 
 from .captions.prompts import subject_name
@@ -251,16 +252,25 @@ def _inline(value) -> str:
 
 # --- preflight -----------------------------------------------------------------------
 
+CHECK_COLUMNS = ("id", "included", "caption", "reviewed", "crop", "quality", "duplicate_of")
+
+
+@lru_cache(maxsize=64)
+def _caption_patterns(trigger: str, object_type: str):
+    return (re.compile(r"(?<!\w)" + re.escape(trigger) + r"(?!\w)"),
+            re.compile(r"(?<!\w)" + re.escape(object_type) + r"(?!\w)", re.I))
+
+
 def caption_issues(project: dict, caption: str) -> list[str]:
     """Check actual words, so 'car' in 'ohwx_car' or 'cart' doesn't count."""
     if not caption.strip():
         return ["captions"]
     # Toolkit injects the trigger case-sensitively. Don't count part of the
     # trigger itself toward the class phrase (e.g. ohwx-coffee-cup).
-    trigger = re.compile(r"(?<!\w)" + re.escape(project["trigger"]) + r"(?!\w)")
+    trigger, object_type = _caption_patterns(project["trigger"], project["class_word"])
     remainder, instances = trigger.subn(" ", caption.replace("[trigger]", project["trigger"]))
     issues = [] if instances else ["trigger"]
-    if not re.search(r"(?<!\w)" + re.escape(project["class_word"]) + r"(?!\w)", remainder, re.I):
+    if not object_type.search(remainder):
         issues.append("class_word")
     return issues
 
@@ -498,9 +508,9 @@ def export_dataset(app, ctx, project_id: str) -> dict:
     db = app.db
     with db.tx():
         project = db.project(project_id)
-        images = db.images(project_id)
+        images = db.images(project_id, columns=CHECK_COLUMNS + ("file", "filename", "sha256", "identity_score"),
+                           included_only=True)
         fmt = db.settings()["export_format"]
-    included = [i for i in images if i["included"]]
     errors = [c for c in preflight(project, images) if c["level"] == "error"]
     if errors:
         raise ValueError(errors[0]["text"])
@@ -516,7 +526,7 @@ def export_dataset(app, ctx, project_id: str) -> dict:
         root.mkdir()
         cleanup.callback(shutil.rmtree, root, ignore_errors=True)
         dataset.mkdir()
-        manifest, reused = _render_dataset(ctx, project_dir, dataset, base, included, fmt,
+        manifest, reused = _render_dataset(ctx, project_dir, dataset, base, images, fmt,
                                            _previous_renders(db, project_id))
         buckets = Counter(f"{row['width']}×{row['height']}" for row in manifest)
         config = build_job_config(project, params, str(dataset.resolve()), str((root / "output").resolve()))

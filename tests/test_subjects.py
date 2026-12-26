@@ -46,17 +46,39 @@ def test_subject_threshold_splits_look_alikes_below_threshold():
     assert labels.tolist() in ([0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0])
 
 
+def test_one_group_fast_path_checks_every_view_and_keeps_input():
+    rng = np.random.default_rng(23)
+    item, other = np.eye(2, 384)
+    views = noisy_copies(item, 36, rng).astype(np.float32)
+    original = views.copy()
+    assert cluster_embeddings(views, 0.55).tolist() == [0] * len(views)
+    np.testing.assert_array_equal(views, original)
+    # Matching first and last shots are no guarantee about the middle.
+    views[13] = other
+    labels = cluster_embeddings(views, 0.55)
+    assert np.flatnonzero(labels).tolist() == [13]
+
+
+def test_threshold_equality_joins_the_running_group():
+    views = np.tile([1., 0.], (16, 1))
+    views[1] = [0.6, 0.8]
+    assert cluster_embeddings(views, 0.6).tolist() == [0] * len(views)
+    assert cluster_embeddings(views, 0.600001).tolist() == [0, 1] + [0] * 14
+
+
 # --- worker ------------------------------------------------------------------------
 
 def test_worker_embeds_without_a_caption_model(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOLORA_FAKE_CAPTION", "1")
     Image.new("RGB", (64, 48), (200, 30, 30)).save(tmp_path / "red.jpg")
     Image.new("RGB", (64, 48), (30, 30, 200)).save(tmp_path / "blue.jpg")
-    items = [{"id": "red", "image": str(tmp_path / "red.jpg")}, {"id": "blue", "image": str(tmp_path / "blue.jpg")},
-             {"id": "gone", "image": str(tmp_path / "missing.jpg")}]
+    items = [{"id": "red", "image": str(tmp_path / "red.jpg")},
+             {"id": "gone", "image": str(tmp_path / "missing.jpg")},
+             {"id": "blue", "image": str(tmp_path / "blue.jpg")}]
     worker = LocalWorker(tmp_path / "logs")
     try:
-        results = {i: (v, e) for i, v, e in worker.embed(sys.executable, str(tmp_path), items, batch_size=2)}
+        results = {i: (v, e) for i, v, e in worker.embed(sys.executable, str(tmp_path), items, batch_size=3)}
+        assert list(results) == ["red", "gone", "blue"]
         assert worker.state == "idle" and worker.model_key is None
     finally:
         worker.shutdown()
